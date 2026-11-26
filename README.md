@@ -1,43 +1,112 @@
-# guap-kit
+# `guap-kit` — Shared Table, Forensic Export, Dual Win32/Iced GUI & Policy-Gated MCP Toolkit
 
-Shared pure-Rust foundation crates for the GUAP `*2rust` ecosystem (`resolver = "2"`, Edition 2024, MSRV 1.88, Apache-2.0).
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/adpaolucci/guap-kit/wiki)
 
-## Workspace Crates
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.88%2B)-orange.svg)](Cargo.toml)
+[![Workspace: 5 Crates](https://img.shields.io/badge/Workspace-5%20Crates-emerald.svg)](Cargo.toml)
+[![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
-| Crate | Purpose |
-|---|---|
-| `guap-table` | Typed `ColumnDef` / `Row` / `CellValue` / `TableProvider` traits, streaming filter/sort/regex, `GetNirQuery` expression parser, and `TableTextCompare` deterministic diff engine (`#![forbid(unsafe_code)]`). |
-| `guap-export` | Forensic export engine for CSV (RFC-4180 + formula neutralization), TSV, JSON, JSONL, air-gapped CSP HTML (horizontal/vertical), pipe-escaped Markdown, and SHA-256/SHA-512 Merkle chain-of-custody manifests (`#![forbid(unsafe_code)]`). |
-| `guap-gui-win32` | Reusable native Win32 virtual `SysListView32` host (`winsafe` `LVS_OWNERDATA` + `LVN_GETDISPINFO`, DWM/UxTheme dark mode, live filter bar, detail/hex inspector pane) with headless-testable `Win32GridState`. |
-| `guap-gui-iced` | Reusable cross-platform `iced 0.14` paginated `IcedDataGrid` and hex/JSON inspector (`#![forbid(unsafe_code)]`). |
-| `guap-mcp` | Reusable MCP JSON-RPC 2.0 (`2024-11-05`) stdio registry exposing `TableProvider` and `ActionCommand` tools with `PolicyMode` read-only vs. mutating policy gates (`-32003`) (`#![forbid(unsafe_code)]`). |
+**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, and `fs2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **GetNir filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
+
+---
+
+## Comparison: Unified `guap-kit` Architecture vs. Bespoke Tooling
+
+| Capability | `guap-kit` Foundation | Bespoke Per-Tool Code |
+|---|---|---|
+| **Tabular Query & Diff** | Shared `TableProvider`, streaming `GetNirQuery`, & deterministic `TableTextCompare` diffing | Duplicated filter/sort parsers per binary |
+| **Spreadsheets & XSS Safety** | Automatic RFC-4180 CSV quoting, CSV/TSV formula neutralization (`=`, `+`, `-`, `@`, `\t`), & CSP-strict HTML | Ad-hoc CSV formatting prone to formula injection |
+| **Chain-of-Custody Integrity** | Deterministic SHA-256 + SHA-512 binary Merkle trees (`CustodyManifest`) with RFC-3161 hooks | Unhashed raw exports without tamper detection |
+| **Desktop Rendering** | Zero-GPU virtual `SysListView32` (`winsafe` + `LVS_OWNERDATA`) & cross-platform `iced 0.14` `IcedDataGrid` | Separate GUI stacks per utility |
+| **AI Agent Safety** | Strict `PolicyMode::ReadOnlyOnly` default (`-32003` SAFETY REFUSAL) & `confirm_destructive` schema injection | Unguarded tool calls |
+
+---
+
+## Workspace Architecture (5 Crates)
+
+```text
+guap-kit/
+├── Cargo.toml                  # Workspace root (5 crates, resolver = "2", edition 2024, MSRV 1.88, Apache-2.0)
+├── deny.toml                   # cargo-deny license & security advisory policy
+├── rustfmt.toml                # Shared workspace formatting configuration
+├── LICENSE / NOTICE            # Apache-2.0 license & attribution notices
+└── crates/
+    ├── guap-table/             # `#![forbid(unsafe_code)]` TableProvider, ColumnDef, Row, CellValue, GetNirQuery, TableTextCompare
+    ├── guap-export/            # `#![forbid(unsafe_code)]` 7-format exporter (CSV/TSV/JSON/JSONL/HTML/HTML-V/MD) + Merkle CustodyManifest
+    ├── guap-gui-win32/         # Reusable native Win32 virtual SysListView32 host (`LVS_OWNERDATA`, DWM/UxTheme dark mode, hex pane)
+    ├── guap-gui-iced/          # `#![forbid(unsafe_code)]` Reusable Iced 0.14 paginated IcedDataGrid & JSON/hex inspector
+    └── guap-mcp/               # `#![forbid(unsafe_code)]` MCP JSON-RPC 2.0 (2024-11-05) stdio registry with PolicyMode gates
+```
+
+---
+
+## Workspace Crates & Core Primitives
+
+### 1. `guap-table` (`#![forbid(unsafe_code)]`)
+- **Provider Abstraction**: `TableSchema`, `ColumnDef`, `ColumnType`, `CellValue`, `Row` (with structured `detail_json` & raw-byte inspection), and `TableProvider` (`is_read_only()`).
+- **`GetNirQuery` Engine**: Expression filter parser (`==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `~` regex, boolean `AND`/`OR`/`NOT` with nesting limits & numeric `> 2^53` precision preservation), column projection, multi-column sorting, and offset/limit pagination.
+- **`TableTextCompare`**: Deterministic row-keyed diff engine comparing two tables (`Added`, `Removed`, `Modified`, `Unchanged`) with duplicate-key validation.
+
+### 2. `guap-export` (`#![forbid(unsafe_code)]`)
+- **7 Deterministic Export Formats**: `csv`, `tsv`, `json`, `jsonl`, `html` (horizontal table with strict offline CSP), `html-vertical` (record card view), and pipe-escaped `markdown`.
+- **CSV / TSV Formula Injection Neutralization**: Prefixes dangerous leading triggers (`=`, `+`, `-`, `@`, `\t`, `\r`, including after leading whitespace or UTF-8 BOM) so spreadsheet viewers never execute cells.
+- **Merkle Chain-of-Custody (`CustodyManifest`)**: Computes per-leaf SHA-256 and SHA-512 hashes over every exported artifact and aggregates them into balanced `merkle_root_sha256` and `merkle_root_sha512` proofs.
+
+### 3. `guap-gui-win32` & `guap-gui-iced`
+- **`guap-gui-win32`**: Native Windows virtual list view (`LVS_OWNERDATA` + `LVN_GETDISPINFO`) capable of smooth 25,000+ row rendering over RDP and VMs without GPU acceleration, paired with a headless-testable `Win32GridState` (`default-features = false`).
+- **`guap-gui-iced`**: Pure-Rust cross-platform `iced 0.14` (`wgpu` + `tiny-skia` CPU fallback) paginated `IcedDataGrid` supporting filter bars, sorting, detail JSON panes, and hex dump viewers.
+
+### 4. `guap-mcp` (`#![forbid(unsafe_code)]`)
+- **MCP Protocol `2024-11-05`**: Full JSON-RPC 2.0 `stdio` loop (`initialize`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`) with strict `-32700` parse, `-32601` unknown-method, `-32602` invalid-params, and `-32003` policy errors.
+- **`PolicyMode` Gates**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`), automatically injecting `dry_run` and `confirm_destructive` schema parameters and enforcing `ReadOnlyOnly` refusals.
+
+---
 
 ## Consuming from `*2rust` Suites
 
-Reference crates via relative workspace paths in downstream `Cargo.toml`:
+Reference `guap-kit` crates via sibling relative workspace paths in downstream `Cargo.toml` files:
 
 ```toml
-guap-table = { path = "../../guap-kit/crates/guap-table" }
-guap-export = { path = "../../guap-kit/crates/guap-export" }
-guap-gui-win32 = { path = "../../guap-kit/crates/guap-gui-win32" }
-guap-gui-iced = { path = "../../guap-kit/crates/guap-gui-iced" }
-guap-mcp = { path = "../../guap-kit/crates/guap-mcp" }
+[workspace.dependencies]
+guap-table = { path = "../guap-kit/crates/guap-table" }
+guap-export = { path = "../guap-kit/crates/guap-export" }
+guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" } # or default-features = false in headless crates
+guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
+guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
 ```
 
 ### `guap-gui-win32` Manifest & Feature Guidance
 
-- **Native Win32 GUI binaries (`native-host` feature, enabled by default)**: `winsafe` links `COMCTL32.dll` v6 entrypoints (`TaskDialog`, `SetWindowSubclass`, `DefSubclassProc`). Downstream `*-win32` crates enabling `native-host` must embed a `Microsoft.Windows.Common-Controls` `6.0.0.0` `app.manifest` via `cargo:rustc-link-arg=` in `build.rs` (see `chrome2rust-win32/build.rs`) so both binaries and test executables launch cleanly without `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND`).
-- **Headless state consumers without a manifest**: Depend on `guap-gui-win32 = { path = "../../guap-kit/crates/guap-gui-win32", default-features = false }` to use `Win32GridState`, `Win32TableHostConfig`, `format_hex_dump`, and `write_utf16_into_buf` with zero `winsafe`/`COMCTL32.dll` linkage (verified via `cargo test -p guap-gui-win32 --no-default-features`).
+- **Native Win32 GUI binaries (`native-host` feature, enabled by default)**: `winsafe` links `COMCTL32.dll` v6 entrypoints (`TaskDialog`, `SetWindowSubclass`, `DefSubclassProc`). Downstream `*-win32` crates enabling `native-host` must embed a `Microsoft.Windows.Common-Controls` `6.0.0.0` `app.manifest` via `build.rs` so both binaries and test executables launch cleanly without `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND`).
+- **Headless state consumers without a manifest**: Depend on `guap-gui-win32` with `default-features = false` to use `Win32GridState`, `Win32TableHostConfig`, `format_hex_dump`, and `write_utf16_into_buf` with zero `COMCTL32.dll` linkage.
 
-## Verification
+---
+
+## Building, Testing & Verification
 
 ```powershell
-cargo fmt --check
-cargo check --workspace
-cargo check -p guap-gui-win32 --no-default-features
-cargo test --workspace
-cargo test -p guap-gui-win32 --no-default-features
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p guap-gui-win32 --no-default-features --all-targets -- -D warnings
-cargo +stable-x86_64-pc-windows-msvc check --workspace
+cargo fmt --all -- --check
+cargo check --workspace --offline
+cargo check -p guap-gui-win32 --no-default-features --offline
+cargo test --workspace --exclude guap-gui-win32 --offline
+cargo test -p guap-gui-win32 --no-default-features --lib --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
 ```
+
+---
+
+## Wiki Documentation
+
+Explore the full [`guap-kit` Project Wiki](https://github.com/adpaolucci/guap-kit/wiki):
+- [Architecture](https://github.com/adpaolucci/guap-kit/wiki/Architecture)
+- [Table Query & Diff Engine (`guap-table`)](https://github.com/adpaolucci/guap-kit/wiki/Table-Query-and-Diff-Engine)
+- [Exports & Merkle Custody (`guap-export`)](https://github.com/adpaolucci/guap-kit/wiki/Exports-and-Merkle-Custody)
+- [Dual GUI Hosts: Win32 & Iced](https://github.com/adpaolucci/guap-kit/wiki/Dual-GUI-Hosts-Win32-and-Iced)
+- [MCP Protocol & Policy Gates (`guap-mcp`)](https://github.com/adpaolucci/guap-kit/wiki/MCP-Protocol-and-Policy-Gates)
+- [Building, Testing & Downstream Integration](https://github.com/adpaolucci/guap-kit/wiki/Building-Testing-and-Integration)
+- [Security & Stability](https://github.com/adpaolucci/guap-kit/wiki/Security-and-Stability)
+
+## License
+
+Licensed under the [**Apache License, Version 2.0**](LICENSE). See [`NOTICE`](NOTICE) for attribution.
