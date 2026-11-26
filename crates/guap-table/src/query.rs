@@ -4,7 +4,7 @@ use crate::model::{CellValue, SortDirection, TableData, TableQuery, TableSchema}
 use crate::provider::{TableProvider, apply_query};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GetNirQuery {
+pub struct GuapQuery {
     pub columns: Option<Vec<String>>,
     pub filter_expr: Option<String>,
     pub sort: Vec<(String, SortDirection)>,
@@ -14,7 +14,7 @@ pub struct GetNirQuery {
 
 const MAX_FILTER_DEPTH: usize = 64;
 
-impl GetNirQuery {
+impl GuapQuery {
     pub fn new() -> Self {
         Self::default()
     }

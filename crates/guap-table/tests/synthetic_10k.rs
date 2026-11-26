@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use chrono::{TimeZone, Utc};
 use guap_table::{
-    CellValue, ColumnDef, ColumnType, CompareOp, DiffKind, FilterExpr, GetNirQuery, InMemoryTableProvider, Row,
+    CellValue, ColumnDef, ColumnType, CompareOp, DiffKind, FilterExpr, GuapQuery, InMemoryTableProvider, Row,
     SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema, TableTextCompare,
 };
 
@@ -236,7 +236,7 @@ fn query_10k_multi_sort_projection_and_pagination() {
 }
 
 #[test]
-fn get_nir_query_10k_expressions() {
+fn guap_query_10k_expressions() {
     let schema = build_synthetic_schema();
     let provider = InMemoryTableProvider::new(
         "synthetic_hosts",
@@ -245,39 +245,39 @@ fn get_nir_query_10k_expressions() {
         build_synthetic_rows(10_000),
     );
 
-    let nir = GetNirQuery {
+    let q = GuapQuery {
         columns: Some(vec!["id".into(), "host".into(), "delta".into(), "active".into()]),
         filter_expr: Some(r#"(delta >= 4990 AND host ~ "^edge-[0-9]+") OR (id == 7 AND NOT active == false)"#.into()),
-        sort: GetNirQuery::parse_sort("delta:desc,host:asc").unwrap(),
+        sort: GuapQuery::parse_sort("delta:desc,host:asc").unwrap(),
         offset: 0,
         limit: Some(25),
     };
 
-    let result = nir.execute_provider(&provider).unwrap();
+    let result = q.execute_provider(&provider).unwrap();
     assert!(result.total_rows >= 2);
     assert!(result.rows.iter().any(|r| r.id == 7));
     assert!(result.rows.iter().any(|r| r.id == 9990));
 
     // Timestamp vs Text comparison
-    let ts_nir = GetNirQuery {
+    let ts_q = GuapQuery {
         filter_expr: Some(r#"seen_at >= "2026-11-01T02:46:35Z""#.into()),
         ..Default::default()
     };
-    let ts_res = ts_nir.execute_provider(&provider).unwrap();
+    let ts_res = ts_q.execute_provider(&provider).unwrap();
     // 2h46m35s = 9995 seconds -> rows 9995..=9999 (5 rows)
     assert_eq!(ts_res.total_rows, 5);
 
     // Parse error diagnostics
     assert!(matches!(
-        GetNirQuery::parse_filter("(id == 1"),
+        GuapQuery::parse_filter("(id == 1"),
         Err(TableError::QueryParse(_))
     ));
     assert!(matches!(
-        GetNirQuery::parse_filter("id == \"unterminated"),
+        GuapQuery::parse_filter("id == \"unterminated"),
         Err(TableError::QueryParse(_))
     ));
     assert!(matches!(
-        GetNirQuery::parse_sort("id:sideways"),
+        GuapQuery::parse_sort("id:sideways"),
         Err(TableError::QueryParse(_))
     ));
 }
@@ -342,31 +342,31 @@ fn table_text_compare_10k_diff() {
 }
 
 #[test]
-fn get_nir_query_rejects_standalone_amp_pipe_and_excessive_nesting() {
+fn guap_query_rejects_standalone_amp_pipe_and_excessive_nesting() {
     for bad in ["host ~ foo|bar", "a = 1 & b = 2", "a = 1 | b = 2", "&", "|"] {
         assert!(
-            matches!(GetNirQuery::parse_filter(bad), Err(TableError::QueryParse(_))),
+            matches!(GuapQuery::parse_filter(bad), Err(TableError::QueryParse(_))),
             "expected QueryParse error for {bad:?}"
         );
     }
 
     // Quoted '|' inside regex literal remains valid
-    assert!(GetNirQuery::parse_filter(r#"host ~ "foo|bar""#).is_ok());
+    assert!(GuapQuery::parse_filter(r#"host ~ "foo|bar""#).is_ok());
 
     // 64 parens allowed; 65 parens rejected
     let ok_parens = format!("{}id == 1{}", "(".repeat(64), ")".repeat(64));
-    assert!(GetNirQuery::parse_filter(&ok_parens).is_ok());
+    assert!(GuapQuery::parse_filter(&ok_parens).is_ok());
 
     let too_many_parens = format!("{}id == 1{}", "(".repeat(65), ")".repeat(65));
     assert!(matches!(
-        GetNirQuery::parse_filter(&too_many_parens),
+        GuapQuery::parse_filter(&too_many_parens),
         Err(TableError::QueryParse(msg)) if msg.contains("depth")
     ));
 
     // >64 NOTs rejected
     let too_many_nots = format!("{}id == 1", "NOT ".repeat(65));
     assert!(matches!(
-        GetNirQuery::parse_filter(&too_many_nots),
+        GuapQuery::parse_filter(&too_many_nots),
         Err(TableError::QueryParse(msg)) if msg.contains("depth")
     ));
 }

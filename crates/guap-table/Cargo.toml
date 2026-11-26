@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Typed table schemas, streaming filter/sort/regex, GetNir query parser, and TableTextCompare diff engine for GUAP suites"
+description = "Typed table schemas, streaming filter/sort/regex, GuapQuery parser, and TableTextCompare diff engine for GUAP suites"
 
 [dependencies]
 chrono.workspace = true

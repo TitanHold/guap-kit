@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use guap_table::{
-    FilterExpr, GetNirQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema,
+    FilterExpr, GuapQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -195,7 +195,7 @@ impl McpServerRegistry {
             properties.insert(
                 "filter".to_string(),
                 json!({
-                    "description": "Filter expression string (GetNir syntax) or structured FilterExpr object",
+                    "description": "Filter expression string (GuapQuery syntax) or structured FilterExpr object",
                 }),
             );
             properties.insert(
@@ -517,7 +517,7 @@ fn parse_table_query(schema: &TableSchema, args: &Value) -> Result<TableQuery, J
             if s.trim().is_empty() {
                 None
             } else {
-                Some(GetNirQuery::parse_filter(s).map_err(McpToolError::from)?)
+                Some(GuapQuery::parse_filter(s).map_err(McpToolError::from)?)
             }
         }
         Some(other) => {
@@ -530,7 +530,7 @@ fn parse_table_query(schema: &TableSchema, args: &Value) -> Result<TableQuery, J
     let sort = match obj.get("sort") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(spec)) => {
-            let parsed = GetNirQuery::parse_sort(spec).map_err(McpToolError::from)?;
+            let parsed = GuapQuery::parse_sort(spec).map_err(McpToolError::from)?;
             let mut resolved = Vec::with_capacity(parsed.len());
             for (col, dir) in parsed {
                 let idx = schema

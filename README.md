@@ -7,7 +7,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 [![Workspace: 5 Crates](https://img.shields.io/badge/Workspace-5%20Crates-emerald.svg)](Cargo.toml)
 [![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
-**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, and `fs2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **GetNir filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
+**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, and `fs2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
 
 ---
 
@@ -15,7 +15,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 
 | Capability | `guap-kit` Foundation | Bespoke Per-Tool Code |
 |---|---|---|
-| **Tabular Query & Diff** | Shared `TableProvider`, streaming `GetNirQuery`, & deterministic `TableTextCompare` diffing | Duplicated filter/sort parsers per binary |
+| **Tabular Query & Diff** | Shared `TableProvider`, streaming `GuapQuery`, & deterministic `TableTextCompare` diffing | Duplicated filter/sort parsers per binary |
 | **Spreadsheets & XSS Safety** | Automatic RFC-4180 CSV quoting, CSV/TSV formula neutralization (`=`, `+`, `-`, `@`, `\t`), & CSP-strict HTML | Ad-hoc CSV formatting prone to formula injection |
 | **Chain-of-Custody Integrity** | Deterministic SHA-256 + SHA-512 binary Merkle trees (`CustodyManifest`) with RFC-3161 hooks | Unhashed raw exports without tamper detection |
 | **Desktop Rendering** | Zero-GPU virtual `SysListView32` (`winsafe` + `LVS_OWNERDATA`) & cross-platform `iced 0.14` `IcedDataGrid` | Separate GUI stacks per utility |
@@ -32,7 +32,7 @@ guap-kit/
 ├── rustfmt.toml                # Shared workspace formatting configuration
 ├── LICENSE / NOTICE            # Apache-2.0 license & attribution notices
 └── crates/
-    ├── guap-table/             # `#![forbid(unsafe_code)]` TableProvider, ColumnDef, Row, CellValue, GetNirQuery, TableTextCompare
+    ├── guap-table/             # `#![forbid(unsafe_code)]` TableProvider, ColumnDef, Row, CellValue, GuapQuery, TableTextCompare
     ├── guap-export/            # `#![forbid(unsafe_code)]` 7-format exporter (CSV/TSV/JSON/JSONL/HTML/HTML-V/MD) + Merkle CustodyManifest
     ├── guap-gui-win32/         # Reusable native Win32 virtual SysListView32 host (`LVS_OWNERDATA`, DWM/UxTheme dark mode, hex pane)
     ├── guap-gui-iced/          # `#![forbid(unsafe_code)]` Reusable Iced 0.14 paginated IcedDataGrid & JSON/hex inspector
@@ -45,7 +45,7 @@ guap-kit/
 
 ### 1. `guap-table` (`#![forbid(unsafe_code)]`)
 - **Provider Abstraction**: `TableSchema`, `ColumnDef`, `ColumnType`, `CellValue`, `Row` (with structured `detail_json` & raw-byte inspection), and `TableProvider` (`is_read_only()`).
-- **`GetNirQuery` Engine**: Expression filter parser (`==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `~` regex, boolean `AND`/`OR`/`NOT` with nesting limits & numeric `> 2^53` precision preservation), column projection, multi-column sorting, and offset/limit pagination.
+- **`GuapQuery` Engine**: Expression filter parser (`==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `~` regex, boolean `AND`/`OR`/`NOT` with nesting limits & numeric `> 2^53` precision preservation), column projection, multi-column sorting, and offset/limit pagination.
 - **`TableTextCompare`**: Deterministic row-keyed diff engine comparing two tables (`Added`, `Removed`, `Modified`, `Unchanged`) with duplicate-key validation.
 
 ### 2. `guap-export` (`#![forbid(unsafe_code)]`)

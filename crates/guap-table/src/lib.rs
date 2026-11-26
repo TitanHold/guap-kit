@@ -12,4 +12,4 @@ pub use error::TableError;
 pub use filter::{CompareOp, CompiledFilter, FilterExpr};
 pub use model::{CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableQuery, TableSchema};
 pub use provider::{InMemoryTableProvider, TableProvider, apply_query};
-pub use query::GetNirQuery;
+pub use query::GuapQuery;
