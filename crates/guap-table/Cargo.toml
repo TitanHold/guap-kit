@@ -1,0 +1,16 @@
+[package]
+name = "guap-table"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed table schemas, streaming filter/sort/regex, GetNir query parser, and TableTextCompare diff engine for GUAP suites"
+
+[dependencies]
+chrono.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

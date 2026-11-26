@@ -1,0 +1,21 @@
+[package]
+name = "guap-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Forensic export formats (CSV, TSV, JSON, JSONL, air-gapped HTML, Markdown) and SHA-256/SHA-512 Merkle chain-of-custody for GUAP suites"
+
+[dependencies]
+guap-table.workspace = true
+chrono.workspace = true
+csv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

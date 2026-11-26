@@ -1,0 +1,30 @@
+[package]
+name = "guap-gui-win32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable native Win32 virtual SysListView32 host (winsafe + DWM/UxTheme dark mode) for GUAP suites"
+
+[features]
+default = ["native-host"]
+native-host = ["dep:winsafe", "dep:windows", "dep:arboard"]
+
+[dependencies]
+guap-table.workspace = true
+guap-export.workspace = true
+guap-mcp.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { workspace = true, optional = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls"], optional = true }
+arboard = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

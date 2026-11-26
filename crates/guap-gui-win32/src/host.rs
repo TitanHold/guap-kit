@@ -1,0 +1,738 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::slice;
+use std::sync::Arc;
+
+use guap_export::ExportFormat;
+use guap_mcp::{ActionCommand, ActionRiskLevel};
+use guap_table::TableProvider;
+use serde_json::json;
+use winsafe::{self as w, co, gui, msg, prelude::*};
+
+use crate::dialogs::{copy_to_clipboard, pick_save_export};
+use crate::state::{Win32GridState, Win32TableHostConfig, write_utf16_into_buf};
+use crate::theme::{
+    DARK_BG, DARK_HEADER_TEXT, DARK_SURFACE, DARK_TEXT, DarkPalette, apply_control_theme, apply_listview_dark_mode,
+    apply_title_bar_dark_mode,
+};
+
+const IDM_EXPORT_CSV: u16 = 1001;
+const IDM_EXPORT_TSV: u16 = 1002;
+const IDM_EXPORT_JSON: u16 = 1003;
+const IDM_EXPORT_JSONL: u16 = 1004;
+const IDM_EXPORT_HTML: u16 = 1005;
+const IDM_EXPORT_HTML_V: u16 = 1006;
+const IDM_EXPORT_MD: u16 = 1007;
+const IDM_EXIT: u16 = 1099;
+
+const IDM_VIEW_REFRESH: u16 = 2001;
+const IDM_VIEW_HEX: u16 = 2002;
+const IDM_VIEW_REGEX: u16 = 2003;
+
+const IDM_HELP_ABOUT: u16 = 4001;
+const IDM_ACTION_BASE: u16 = 10_000;
+const MAX_ACTION_MENU_ITEMS: usize = 50_000;
+
+fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU> {
+    let menu = w::HMENU::CreateMenu()?;
+
+    let file_m = w::HMENU::CreatePopupMenu()?;
+    file_m.append_item(&[
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_CSV,
+            text: "Export &CSV...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_TSV,
+            text: "Export &TSV...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_JSON,
+            text: "Export &JSON...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_JSONL,
+            text: "Export JSON&L...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_HTML,
+            text: "Export &HTML (Horizontal)...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_HTML_V,
+            text: "Export HTML (&Vertical)...",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXPORT_MD,
+            text: "Export &Markdown...",
+        },
+        w::MenuItem::Separator,
+        w::MenuItem::Entry {
+            cmd_id: IDM_EXIT,
+            text: "E&xit",
+        },
+    ])?;
+
+    let view_m = w::HMENU::CreatePopupMenu()?;
+    view_m.append_item(&[
+        w::MenuItem::Entry {
+            cmd_id: IDM_VIEW_REFRESH,
+            text: "&Refresh",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_VIEW_HEX,
+            text: "Toggle &Hex Pane",
+        },
+        w::MenuItem::Entry {
+            cmd_id: IDM_VIEW_REGEX,
+            text: "Toggle Rege&x Filter",
+        },
+    ])?;
+
+    let mut top_items = vec![
+        w::MenuItem::Submenu {
+            submenu: &file_m,
+            text: "&File",
+        },
+        w::MenuItem::Submenu {
+            submenu: &view_m,
+            text: "&View",
+        },
+    ];
+
+    let actions_m = if !actions.is_empty() {
+        let m = w::HMENU::CreatePopupMenu()?;
+        for (idx, action) in actions.iter().take(MAX_ACTION_MENU_ITEMS).enumerate() {
+            let badge = match action.risk_level() {
+                ActionRiskLevel::ReadOnly => "[ReadOnly]",
+                ActionRiskLevel::Mutating => "[Mutating]",
+                ActionRiskLevel::PrivilegedMutating => "[Privileged]",
+            };
+            let label = format!("{} {}", badge, action.command_id());
+            m.append_item(&[w::MenuItem::Entry {
+                cmd_id: IDM_ACTION_BASE + (idx as u16),
+                text: &label,
+            }])?;
+        }
+        Some(m)
+    } else {
+        None
+    };
+    if let Some(ref m) = actions_m {
+        top_items.push(w::MenuItem::Submenu {
+            submenu: m,
+            text: "&Actions",
+        });
+    }
+
+    let help_m = w::HMENU::CreatePopupMenu()?;
+    help_m.append_item(&[w::MenuItem::Entry {
+        cmd_id: IDM_HELP_ABOUT,
+        text: "&About...",
+    }])?;
+    top_items.push(w::MenuItem::Submenu {
+        submenu: &help_m,
+        text: "&Help",
+    });
+
+    menu.append_item(&top_items)?;
+    Ok(menu)
+}
+
+fn load_icon_safe() -> gui::Icon {
+    if let Ok(hinst) = w::HINSTANCE::GetModuleHandle(None)
+        && let Ok(mut icon) = hinst.LoadIcon(w::IdIdiStr::Id(101))
+    {
+        return gui::Icon::Handle(icon.leak());
+    }
+    gui::Icon::Idi(co::IDI::APPLICATION)
+}
+
+fn sync_listview_columns_and_rows(list: &gui::ListView, state: &Win32GridState, status: &gui::StatusBar) {
+    loop {
+        let count = list.cols().count().unwrap_or(0);
+        if count == 0 {
+            break;
+        }
+        if unsafe { list.hwnd().SendMessage(msg::LvmDeleteColumn { index: 0 }) }.is_err() {
+            break;
+        }
+    }
+
+    for col in state.columns() {
+        let width = gui::dpi_x(i32::from(col.width_hint.max(60)));
+        let _ = list.cols().add(&col.label, width);
+    }
+
+    let row_count = u32::try_from(state.row_count()).unwrap_or(u32::MAX);
+    let _ = list.items().set_count(row_count, Some(co::LVSICF::NOINVALIDATEALL));
+    let _ = list.hwnd().InvalidateRect(None, false);
+    status.parts().set_texts(&[Some(&state.status_message)]);
+}
+
+fn sync_listview_rows_only(list: &gui::ListView, state: &Win32GridState, status: &gui::StatusBar) {
+    let row_count = u32::try_from(state.row_count()).unwrap_or(u32::MAX);
+    let _ = list.items().set_count(row_count, Some(co::LVSICF::NOINVALIDATEALL));
+    let _ = list.hwnd().InvalidateRect(None, false);
+    status.parts().set_texts(&[Some(&state.status_message)]);
+}
+
+pub fn run_win32_suite(
+    config: Win32TableHostConfig,
+    providers: Vec<Arc<dyn TableProvider>>,
+    actions: Vec<Arc<dyn ActionCommand>>,
+) -> anyhow::Result<()> {
+    let dark_mode = config.dark_mode;
+    let app_title = config.app_title.clone();
+    let hmenu = build_main_menu(&actions).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
+    let palette = DarkPalette::new().map_err(|e| anyhow::anyhow!("Palette init failed: {e}"))?;
+    let state = Rc::new(RefCell::new(Win32GridState::new(config, providers, actions)));
+
+    let wnd = gui::WindowMain::new(gui::WindowMainOpts {
+        title: &app_title,
+        size: gui::dpi(1240, 760),
+        style: co::WS::CAPTION
+            | co::WS::SYSMENU
+            | co::WS::CLIPCHILDREN
+            | co::WS::BORDER
+            | co::WS::VISIBLE
+            | co::WS::SIZEBOX
+            | co::WS::MINIMIZEBOX
+            | co::WS::MAXIMIZEBOX,
+        class_icon: load_icon_safe(),
+        class_bg_brush: if dark_mode {
+            gui::Brush::Handle(unsafe { palette.bg_brush.raw_copy() })
+        } else {
+            gui::Brush::Color(co::COLOR::BTNFACE)
+        },
+        menu: hmenu,
+        ..Default::default()
+    });
+
+    let tool_names: Vec<String> = state.borrow().providers.iter().map(|p| p.schema().title).collect();
+    let tool_refs: Vec<&str> = tool_names.iter().map(String::as_str).collect();
+
+    let tool_list = gui::ListBox::new(
+        &wnd,
+        gui::ListBoxOpts {
+            position: gui::dpi(8, 8),
+            size: gui::dpi(210, 690),
+            items: &tool_refs,
+            ..Default::default()
+        },
+    );
+
+    let filter_lbl = gui::Label::new(
+        &wnd,
+        gui::LabelOpts {
+            text: "Filter:",
+            position: gui::dpi(228, 12),
+            size: gui::dpi(42, 20),
+            ..Default::default()
+        },
+    );
+
+    let filter_edit = gui::Edit::new(
+        &wnd,
+        gui::EditOpts {
+            position: gui::dpi(274, 9),
+            width: gui::dpi_x(260),
+            height: gui::dpi_y(23),
+            ..Default::default()
+        },
+    );
+
+    let chk_regex = gui::CheckBox::new(
+        &wnd,
+        gui::CheckBoxOpts {
+            text: "Regex",
+            position: gui::dpi(544, 11),
+            size: gui::dpi(64, 20),
+            ..Default::default()
+        },
+    );
+
+    let btn_refresh = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Refresh",
+            position: gui::dpi(616, 8),
+            width: gui::dpi_x(76),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let btn_export = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Export CSV...",
+            position: gui::dpi(698, 8),
+            width: gui::dpi_x(92),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let btn_hex = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Hex Pane",
+            position: gui::dpi(796, 8),
+            width: gui::dpi_x(78),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let btn_copy = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Copy Row",
+            position: gui::dpi(880, 8),
+            width: gui::dpi_x(78),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let list = gui::ListView::new(
+        &wnd,
+        gui::ListViewOpts {
+            position: gui::dpi(228, 40),
+            size: gui::dpi(640, 658),
+            control_style: co::LVS::REPORT | co::LVS::OWNERDATA | co::LVS::SHOWSELALWAYS | co::LVS::SINGLESEL,
+            control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER | co::LVS_EX::GRIDLINES,
+            ..Default::default()
+        },
+    );
+
+    let inspector = gui::Edit::new(
+        &wnd,
+        gui::EditOpts {
+            position: gui::dpi(876, 40),
+            width: gui::dpi_x(356),
+            height: gui::dpi_y(658),
+            control_style: co::ES::MULTILINE | co::ES::READONLY | co::ES::AUTOVSCROLL | co::ES::AUTOHSCROLL,
+            window_style: co::WS::CHILD | co::WS::TABSTOP | co::WS::VISIBLE | co::WS::VSCROLL | co::WS::HSCROLL,
+            ..Default::default()
+        },
+    );
+
+    let status = gui::StatusBar::new(&wnd, &[gui::SbPart::Proportional(1)]);
+
+    // Window creation: apply dark mode, monospace font, initial columns & virtual row count
+    {
+        let wnd_c = wnd.clone();
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let filter_edit_c = filter_edit.clone();
+        let status_c = status.clone();
+        let state_c = state.clone();
+        let mono_raw = palette.mono_font.as_ref().map(|f| unsafe { f.raw_copy() });
+
+        wnd.on().wm_create(move |_| {
+            apply_title_bar_dark_mode(wnd_c.hwnd(), dark_mode);
+            if dark_mode {
+                apply_control_theme(tool_list_c.hwnd(), Some("DarkMode_Explorer"));
+                apply_control_theme(filter_edit_c.hwnd(), Some("DarkMode_CFD"));
+                apply_control_theme(inspector_c.hwnd(), Some("DarkMode_Explorer"));
+            }
+            apply_listview_dark_mode(&list_c, dark_mode);
+            if let Some(hfont) = &mono_raw {
+                unsafe {
+                    inspector_c.hwnd().SendMessage(msg::WmSetFont {
+                        hfont: hfont.raw_copy(),
+                        redraw: true,
+                    });
+                }
+            }
+            if !state_c.borrow().providers.is_empty() {
+                let _ = unsafe { tool_list_c.hwnd().SendMessage(msg::LbSetCurSel { index: Some(0) }) };
+            }
+            sync_listview_columns_and_rows(&list_c, &state_c.borrow(), &status_c);
+            let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            Ok(0)
+        });
+    }
+
+    // Responsive layout on resize
+    {
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        let _keep = (&filter_lbl, &chk_regex, &btn_refresh, &btn_export, &btn_hex, &btn_copy);
+        wnd.on().wm_size(move |p| {
+            if p.request == co::SIZE_R::MINIMIZED || p.client_area.cx <= 0 || p.client_area.cy <= 0 {
+                return Ok(());
+            }
+            unsafe {
+                status_c.hwnd().SendMessage(msg::WmSize {
+                    request: p.request,
+                    client_area: p.client_area,
+                });
+            }
+            let w = p.client_area.cx;
+            let h = p.client_area.cy;
+            let pad = gui::dpi_x(8);
+            let top = gui::dpi_y(40);
+            let sb_h = gui::dpi_y(24);
+            let body_h = (h - top - sb_h - gui::dpi_y(6)).max(gui::dpi_y(120));
+            let sidebar_w = gui::dpi_x(210);
+            let right_x = pad + sidebar_w + pad;
+            let remaining = (w - right_x - pad).max(gui::dpi_x(300));
+            let insp_w = (remaining / 3).clamp(gui::dpi_x(260), gui::dpi_x(460));
+            let list_w = (remaining - insp_w - pad).max(gui::dpi_x(240));
+
+            let _ = tool_list_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(pad, pad),
+                w::SIZE::with(sidebar_w, (h - 2 * pad - sb_h).max(gui::dpi_y(120))),
+                co::SWP::NOZORDER,
+            );
+            let _ = list_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(right_x, top),
+                w::SIZE::with(list_w, body_h),
+                co::SWP::NOZORDER,
+            );
+            let _ = inspector_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(right_x + list_w + pad, top),
+                w::SIZE::with(insp_w, body_h),
+                co::SWP::NOZORDER,
+            );
+            Ok(())
+        });
+    }
+
+    // Dark CTLCOLOR handlers
+    if dark_mode {
+        let bg_raw = unsafe { palette.bg_brush.raw_copy() };
+        let surf_raw = unsafe { palette.surface_brush.raw_copy() };
+        wnd.on().wm_ctl_color_static(move |p| {
+            p.hdc.SetTextColor(DARK_HEADER_TEXT)?;
+            p.hdc.SetBkColor(DARK_BG)?;
+            Ok(unsafe { bg_raw.raw_copy() })
+        });
+        let surf_raw2 = unsafe { palette.surface_brush.raw_copy() };
+        wnd.on().wm_ctl_color_edit(move |p| {
+            p.hdc.SetTextColor(DARK_TEXT)?;
+            p.hdc.SetBkColor(DARK_SURFACE)?;
+            Ok(unsafe { surf_raw2.raw_copy() })
+        });
+        wnd.on().wm_ctl_color_list_box(move |p| {
+            p.hdc.SetTextColor(DARK_TEXT)?;
+            p.hdc.SetBkColor(DARK_SURFACE)?;
+            Ok(unsafe { surf_raw.raw_copy() })
+        });
+    }
+
+    // Virtual SysListView32 LVN_GETDISPINFO — direct UTF-16 write without WString empty-string bug
+    {
+        let state_c = state.clone();
+        list.on().lvn_get_disp_info(move |p: &mut w::NMLVDISPINFO| {
+            if p.item.mask.has(co::LVIF::TEXT) && p.item.iItem >= 0 && p.item.iSubItem >= 0 {
+                let (ptr, cch_max) = p.item.raw_pszText();
+                if !ptr.is_null() && cch_max > 0 {
+                    let row_idx = p.item.iItem as usize;
+                    let col_idx = p.item.iSubItem as usize;
+                    let text = state_c.borrow().cell_text(row_idx, col_idx);
+                    let buf = unsafe { slice::from_raw_parts_mut(ptr, cch_max as usize) };
+                    write_utf16_into_buf(&text, buf);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    // Column sort click
+    {
+        let state_c = state.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        list.on().lvn_column_click(move |p| {
+            if p.iSubItem >= 0 && state_c.borrow_mut().toggle_sort(p.iSubItem as usize) {
+                sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            }
+            Ok(())
+        });
+    }
+
+    // O(1) selection lookup via LvmGetNextItem(LVNI::SELECTED)
+    {
+        let state_c = state.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        list.on().lvn_item_changed(move |_| {
+            let sel = unsafe {
+                list_c.hwnd().SendMessage(msg::LvmGetNextItem {
+                    initial_index: None,
+                    relationship: co::LVNI::SELECTED,
+                })
+            };
+            {
+                let mut st = state_c.borrow_mut();
+                st.selected_row = sel.map(|idx| idx as usize);
+            }
+            let text = state_c.borrow().format_inspector_crlf();
+            let _ = inspector_c.set_text(&text);
+            Ok(())
+        });
+    }
+
+    // Tool sidebar selection
+    {
+        let state_c = state.clone();
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        tool_list.on().lbn_sel_change(move || {
+            if let Some(idx) = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) }
+                && state_c.borrow_mut().select_tool(idx as usize)
+            {
+                sync_listview_columns_and_rows(&list_c, &state_c.borrow(), &status_c);
+                let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            }
+            Ok(())
+        });
+    }
+
+    // Live filter edit
+    {
+        let state_c = state.clone();
+        let filter_edit_c = filter_edit.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        filter_edit.on().en_change(move || {
+            let text = filter_edit_c.text().unwrap_or_default();
+            state_c.borrow_mut().set_filter(text);
+            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            Ok(())
+        });
+    }
+
+    // Regex checkbox
+    {
+        let state_c = state.clone();
+        let chk_regex_c = chk_regex.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        chk_regex.on().bn_clicked(move || {
+            let checked = chk_regex_c.is_checked();
+            state_c.borrow_mut().set_use_regex(checked);
+            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            Ok(())
+        });
+    }
+
+    // Toolbar buttons
+    {
+        let state_c = state.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        btn_refresh.on().bn_clicked(move || {
+            state_c.borrow_mut().refresh();
+            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            Ok(())
+        });
+    }
+
+    {
+        let state_c = state.clone();
+        let inspector_c = inspector.clone();
+        btn_hex.on().bn_clicked(move || {
+            {
+                let mut st = state_c.borrow_mut();
+                st.show_hex_pane = !st.show_hex_pane;
+            }
+            let text = state_c.borrow().format_inspector_crlf();
+            let _ = inspector_c.set_text(&text);
+            Ok(())
+        });
+    }
+
+    {
+        let state_c = state.clone();
+        let status_c = status.clone();
+        btn_copy.on().bn_clicked(move || {
+            let text = state_c.borrow().format_inspector_crlf();
+            if copy_to_clipboard(&text) {
+                status_c.parts().set_texts(&[Some("Copied row details to clipboard")]);
+            }
+            Ok(())
+        });
+    }
+
+    let do_export = |wnd_ref: &gui::WindowMain,
+                     state_ref: &Rc<RefCell<Win32GridState>>,
+                     status_ref: &gui::StatusBar,
+                     fmt: ExportFormat| {
+        let (tool_id, default_dir) = {
+            let st = state_ref.borrow();
+            (
+                st.active_tool_id().unwrap_or("export").to_string(),
+                st.default_export_dir.clone(),
+            )
+        };
+        let default_name = format!("{tool_id}.{}", fmt.extension());
+        if let Ok(Some(path)) = pick_save_export(wnd_ref.hwnd(), &default_name, fmt, default_dir.as_deref()) {
+            match state_ref.borrow().export_to_path(&path, fmt) {
+                Ok(manifest) => {
+                    let msg_txt = format!(
+                        "Exported {} (Merkle SHA-256: {}...)",
+                        path.display(),
+                        &manifest.merkle_root_sha256[..12.min(manifest.merkle_root_sha256.len())]
+                    );
+                    status_ref.parts().set_texts(&[Some(msg_txt)]);
+                }
+                Err(err) => {
+                    let _ = wnd_ref.hwnd().MessageBox(
+                        &format!("Export failed: {err}"),
+                        "Export Error",
+                        co::MB::OK | co::MB::ICONERROR,
+                    );
+                }
+            }
+        }
+    };
+
+    {
+        let wnd_c = wnd.clone();
+        let state_c = state.clone();
+        let status_c = status.clone();
+        btn_export.on().bn_clicked(move || {
+            do_export(&wnd_c, &state_c, &status_c, ExportFormat::Csv);
+            Ok(())
+        });
+    }
+
+    // Menu commands
+    for (cmd_id, fmt) in [
+        (IDM_EXPORT_CSV, ExportFormat::Csv),
+        (IDM_EXPORT_TSV, ExportFormat::Tsv),
+        (IDM_EXPORT_JSON, ExportFormat::Json),
+        (IDM_EXPORT_JSONL, ExportFormat::Jsonl),
+        (IDM_EXPORT_HTML, ExportFormat::Html),
+        (IDM_EXPORT_HTML_V, ExportFormat::HtmlVertical),
+        (IDM_EXPORT_MD, ExportFormat::Markdown),
+    ] {
+        let wnd_c = wnd.clone();
+        let state_c = state.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(cmd_id, co::CMD::Menu, move || {
+            do_export(&wnd_c, &state_c, &status_c, fmt);
+            Ok(())
+        });
+    }
+
+    {
+        let wnd_c = wnd.clone();
+        wnd.on().wm_command(IDM_EXIT, co::CMD::Menu, move || {
+            wnd_c.close();
+            Ok(())
+        });
+    }
+
+    {
+        let state_c = state.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(IDM_VIEW_REFRESH, co::CMD::Menu, move || {
+            state_c.borrow_mut().refresh();
+            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            Ok(())
+        });
+    }
+
+    {
+        let state_c = state.clone();
+        let inspector_c = inspector.clone();
+        wnd.on().wm_command(IDM_VIEW_HEX, co::CMD::Menu, move || {
+            {
+                let mut st = state_c.borrow_mut();
+                st.show_hex_pane = !st.show_hex_pane;
+            }
+            let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            Ok(())
+        });
+    }
+
+    {
+        let state_c = state.clone();
+        let chk_regex_c = chk_regex.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(IDM_VIEW_REGEX, co::CMD::Menu, move || {
+            let next = !state_c.borrow().use_regex;
+            chk_regex_c.set_check(next);
+            state_c.borrow_mut().set_use_regex(next);
+            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            Ok(())
+        });
+    }
+
+    // Dynamic ActionCommands menu handlers
+    let action_count = state.borrow().actions.len().min(MAX_ACTION_MENU_ITEMS);
+    for idx in 0..action_count {
+        let cmd_id = IDM_ACTION_BASE + (idx as u16);
+        let wnd_c = wnd.clone();
+        let state_c = state.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(cmd_id, co::CMD::Menu, move || {
+            let action = state_c.borrow().actions[idx].clone();
+            if action.risk_level().is_mutating() {
+                let prompt = format!(
+                    "Execute mutating action '{}'?\n\n{}",
+                    action.command_id(),
+                    action.description()
+                );
+                let resp =
+                    wnd_c
+                        .hwnd()
+                        .MessageBox(&prompt, "Confirm Mutating Action", co::MB::YESNO | co::MB::ICONWARNING)?;
+                if resp != co::DLGID::YES {
+                    return Ok(());
+                }
+            }
+            match action.execute(&json!({ "confirm_destructive": true }), false) {
+                Ok(val) => {
+                    let done_msg = format!("Action '{}' completed", action.command_id());
+                    status_c.parts().set_texts(&[Some(done_msg)]);
+                    let _ = wnd_c.hwnd().MessageBox(
+                        &serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                        action.command_id(),
+                        co::MB::OK | co::MB::ICONINFORMATION,
+                    );
+                }
+                Err(err) => {
+                    let _ = wnd_c.hwnd().MessageBox(
+                        &format!("Action '{}' failed: {err}", action.command_id()),
+                        "Action Error",
+                        co::MB::OK | co::MB::ICONERROR,
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+
+    {
+        let wnd_c = wnd.clone();
+        let title_copy = app_title.clone();
+        wnd.on().wm_command(IDM_HELP_ABOUT, co::CMD::Menu, move || {
+            let _ = wnd_c.hwnd().MessageBox(
+                &format!("{title_copy}\nPowered by guap-gui-win32 (WinSafe LVS_OWNERDATA)"),
+                "About",
+                co::MB::OK | co::MB::ICONINFORMATION,
+            );
+            Ok(())
+        });
+    }
+
+    let _ = wnd.run_main(None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}

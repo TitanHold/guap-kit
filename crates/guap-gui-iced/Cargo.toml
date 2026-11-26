@@ -1,0 +1,23 @@
+[package]
+name = "guap-gui-iced"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable cross-platform Iced 0.14 paginated data-grid and hex/JSON inspector for GUAP suites"
+
+[dependencies]
+guap-table.workspace = true
+guap-export.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+iced.workspace = true
+regex.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
