@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use guap_table::{
-    FilterExpr, GuapQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema,
-};
+use guap_table::{FilterExpr, GuapQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
