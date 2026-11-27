@@ -537,8 +537,8 @@ impl IcedDataGrid {
         } else {
             for (row_idx, row_item) in self.data.rows.iter().enumerate() {
                 let mut cells_row = row![].spacing(6).align_y(Alignment::Center);
-                for col_idx in 0..visible_cols {
-                    let col_type = self.data.schema.columns[col_idx].col_type;
+                for (col_idx, col_def) in self.data.schema.columns.iter().enumerate().take(visible_cols) {
+                    let col_type = col_def.col_type;
                     let cell_str = row_item
                         .cells
                         .get(col_idx)

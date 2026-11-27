@@ -11,7 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/adpaolucci/guap-kit"
 homepage = "https://guap.ca"
@@ -43,7 +43,7 @@ tokio = "1.54"
 winsafe = { version = "0.0.29", features = ["gui", "shell"] }
 iced = { version = "0.14", features = ["wgpu", "tiny-skia", "tokio"] }
 windows = "0.62"
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 dirs = "7.0"
 rfd = "0.18"
 arboard = "3.7"
