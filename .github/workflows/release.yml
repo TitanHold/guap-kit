@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]-*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag override (leave empty to auto-derive YYYY.MM.DD-<4-char-sha>)"
+        required: false
+        default: ""
+      draft:
+        description: "Draft release"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Prerelease"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify & Package GUAP-Kit Crates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libssl-dev \
+            libfontconfig1-dev \
+            libgtk-3-dev \
+            libx11-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxcursor-dev \
+            libgl1-mesa-dev \
+            libglu1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Workspace Tests & Build
+        run: |
+          cargo test --workspace --locked
+          cargo build --workspace --release --locked
+
+      - name: Determine Tag Name
+        id: get_tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_TAG_NAME" ]; then
+              TAG="$INPUT_TAG_NAME"
+            else
+              TAG="$(date -u +%Y.%m.%d)-$(git rev-parse HEAD | cut -c1-4)"
+            fi
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ ! "$TAG" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{4}$ ]]; then
+            echo "::error::Invalid Policy G10 release tag '$TAG'. Expected YYYY.MM.DD-<4-char-hex-sha>."
+            exit 1
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Package Source & SBOM Bundle
+        shell: bash
+        env:
+          TAG: ${{ steps.get_tag.outputs.tag }}
+        run: |
+          mkdir -p dist
+          PKG_NAME="guap-kit-${TAG}-src"
+          git archive --format=tar.gz --prefix="${PKG_NAME}/" -o "dist/${PKG_NAME}.tar.gz" HEAD
+          git archive --format=zip --prefix="${PKG_NAME}/" -o "dist/${PKG_NAME}.zip" HEAD
+          cargo tree --workspace --locked > "dist/SBOM-crates.txt"
+          cd dist
+          sha256sum "${PKG_NAME}.tar.gz" "${PKG_NAME}.zip" "SBOM-crates.txt" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.get_tag.outputs.tag }}
+          name: GUAP-Kit ${{ steps.get_tag.outputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == false && 'false' || 'true' }}
+          prerelease: ${{ github.event.inputs.prerelease || false }}
+          files: |
+            dist/*
+          generate_release_notes: true

@@ -27,6 +27,8 @@ pub struct CustodyManifest {
     pub total_bytes: u64,
     pub merkle_root_sha256: String,
     pub merkle_root_sha512: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_merkle_root_sha256: Option<String>,
     pub leaves: Vec<CustodyLeaf>,
 }
 
@@ -74,23 +76,37 @@ pub fn hash_file_streaming(path: &Path) -> Result<(u64, String, String), ExportE
     ))
 }
 
+const RFC6962_LEAF_PREFIX: u8 = 0x00;
+const RFC6962_NODE_PREFIX: u8 = 0x01;
+
 fn compute_merkle_root<D: Digest>(leaves: &[String]) -> String {
     if leaves.is_empty() {
         return encode_hex_lower(&D::digest(b""));
     }
-    let mut layer: Vec<Vec<u8>> = leaves.iter().map(|leaf| D::digest(leaf.as_bytes()).to_vec()).collect();
+    let mut layer: Vec<Vec<u8>> = leaves
+        .iter()
+        .map(|leaf| {
+            let mut hasher = D::new();
+            hasher.update([RFC6962_LEAF_PREFIX]);
+            hasher.update(leaf.as_bytes());
+            hasher.finalize().to_vec()
+        })
+        .collect();
 
     while layer.len() > 1 {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
-            let mut hasher = D::new();
-            hasher.update(&pair[0]);
             if pair.len() == 2 {
-                hasher.update(&pair[1]);
-            } else {
+                let mut hasher = D::new();
+                hasher.update([RFC6962_NODE_PREFIX]);
                 hasher.update(&pair[0]);
+                hasher.update(&pair[1]);
+                next.push(hasher.finalize().to_vec());
+            } else {
+                // Promote unpaired trailing node directly without duplication
+                // so odd-count trees (e.g. [A, B, C]) never collide with [A, B, C, C].
+                next.push(pair[0].clone());
             }
-            next.push(hasher.finalize().to_vec());
         }
         layer = next;
     }
@@ -106,6 +122,27 @@ pub fn compute_merkle_root_sha512(leaves: &[String]) -> String {
     compute_merkle_root::<Sha512>(leaves)
 }
 
+fn encode_leaf_metadata(leaf: &CustodyLeaf) -> String {
+    format!(
+        "{}|{}:{}|{}|{}:{}|{}:{}",
+        leaf.index,
+        leaf.path.len(),
+        leaf.path,
+        leaf.size_bytes,
+        leaf.sha256.len(),
+        leaf.sha256,
+        leaf.sha512.len(),
+        leaf.sha512,
+    )
+}
+
+/// Compute the RFC 6962 SHA-256 Merkle root cryptographically binding every leaf's
+/// `index`, `path`, `size_bytes`, `sha256`, and `sha512` using length-prefixed encoding.
+pub fn compute_metadata_merkle_root_sha256(leaves: &[CustodyLeaf]) -> String {
+    let encoded: Vec<String> = leaves.iter().map(encode_leaf_metadata).collect();
+    compute_merkle_root_sha256(&encoded)
+}
+
 pub fn build_custody_manifest(
     tool_id: impl Into<String>,
     tool_version: impl Into<String>,
@@ -114,6 +151,7 @@ pub fn build_custody_manifest(
     let sha256_leaves: Vec<String> = leaves.iter().map(|l| l.sha256.clone()).collect();
     let sha512_leaves: Vec<String> = leaves.iter().map(|l| l.sha512.clone()).collect();
     let total_bytes = leaves.iter().map(|l| l.size_bytes).sum();
+    let metadata_merkle_root_sha256 = Some(compute_metadata_merkle_root_sha256(&leaves));
 
     CustodyManifest {
         generated_at: Utc::now(),
@@ -123,8 +161,76 @@ pub fn build_custody_manifest(
         total_bytes,
         merkle_root_sha256: compute_merkle_root_sha256(&sha256_leaves),
         merkle_root_sha512: compute_merkle_root_sha512(&sha512_leaves),
+        metadata_merkle_root_sha256,
         leaves,
     }
+}
+
+/// Cryptographically verify the structural and Merkle integrity of a [`CustodyManifest`]:
+/// - `artifact_count == leaves.len()`
+/// - `total_bytes == sum(leaf.size_bytes)` (checked against overflow)
+/// - sequential `leaf.index == i`
+/// - `merkle_root_sha256` and `merkle_root_sha512` match recomputed RFC 6962 roots
+/// - `metadata_merkle_root_sha256` (when present) matches recomputed leaf-metadata root
+pub fn verify_custody_manifest(manifest: &CustodyManifest) -> Result<(), ExportError> {
+    if manifest.artifact_count != manifest.leaves.len() {
+        return Err(ExportError::CustodyVerification(format!(
+            "artifact_count mismatch: declared {}, found {} leaves",
+            manifest.artifact_count,
+            manifest.leaves.len()
+        )));
+    }
+
+    let mut sum_bytes: u64 = 0;
+    let mut sha256_leaves = Vec::with_capacity(manifest.leaves.len());
+    let mut sha512_leaves = Vec::with_capacity(manifest.leaves.len());
+    for (i, leaf) in manifest.leaves.iter().enumerate() {
+        if leaf.index != i {
+            return Err(ExportError::CustodyVerification(format!(
+                "non-sequential leaf index at position {i}: found {}",
+                leaf.index
+            )));
+        }
+        sum_bytes = sum_bytes.checked_add(leaf.size_bytes).ok_or_else(|| {
+            ExportError::CustodyVerification("total_bytes overflow while summing leaf sizes".to_string())
+        })?;
+        sha256_leaves.push(leaf.sha256.clone());
+        sha512_leaves.push(leaf.sha512.clone());
+    }
+
+    if manifest.total_bytes != sum_bytes {
+        return Err(ExportError::CustodyVerification(format!(
+            "total_bytes mismatch: declared {}, computed {sum_bytes}",
+            manifest.total_bytes
+        )));
+    }
+
+    let expected_sha256 = compute_merkle_root_sha256(&sha256_leaves);
+    if manifest.merkle_root_sha256 != expected_sha256 {
+        return Err(ExportError::CustodyVerification(format!(
+            "merkle_root_sha256 mismatch: declared {}, computed {expected_sha256}",
+            manifest.merkle_root_sha256
+        )));
+    }
+
+    let expected_sha512 = compute_merkle_root_sha512(&sha512_leaves);
+    if manifest.merkle_root_sha512 != expected_sha512 {
+        return Err(ExportError::CustodyVerification(format!(
+            "merkle_root_sha512 mismatch: declared {}, computed {expected_sha512}",
+            manifest.merkle_root_sha512
+        )));
+    }
+
+    if let Some(ref declared_meta_root) = manifest.metadata_merkle_root_sha256 {
+        let expected_meta_root = compute_metadata_merkle_root_sha256(&manifest.leaves);
+        if declared_meta_root != &expected_meta_root {
+            return Err(ExportError::CustodyVerification(format!(
+                "metadata_merkle_root_sha256 mismatch: declared {declared_meta_root}, computed {expected_meta_root}"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> Result<(), ExportError> {

@@ -1,7 +1,8 @@
 use chrono::{TimeZone, Utc};
 use guap_export::{
-    ExportFormat, ExportOptions, compute_merkle_root_sha256, compute_merkle_root_sha512, encode_hex_lower,
-    export_table, hash_file_streaming, neutralize_spreadsheet_cell, sha256_hex, sha512_hex,
+    CustodyLeaf, CustodyManifest, ExportFormat, ExportOptions, build_custody_manifest, compute_merkle_root_sha256,
+    compute_merkle_root_sha512, compute_metadata_merkle_root_sha256, encode_hex_lower, export_table,
+    hash_file_streaming, neutralize_spreadsheet_cell, sha256_hex, sha512_hex, verify_custody_manifest,
     write_custody_manifest_json, write_table_export,
 };
 use guap_table::{CellValue, ColumnDef, ColumnType, Row, TableData, TableSchema};
@@ -158,44 +159,63 @@ fn markdown_escapes_pipes_and_newlines() {
     assert!(md.contains("<br>"));
 }
 
+fn rfc6962_leaf_sha256(data: &[u8]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update([0x00u8]);
+    h.update(data);
+    h.finalize().to_vec()
+}
+
+fn rfc6962_leaf_sha512(data: &[u8]) -> Vec<u8> {
+    let mut h = Sha512::new();
+    h.update([0x00u8]);
+    h.update(data);
+    h.finalize().to_vec()
+}
+
+fn rfc6962_node_sha256(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update([0x01u8]);
+    h.update(left);
+    h.update(right);
+    h.finalize().to_vec()
+}
+
 #[test]
 fn merkle_sha256_and_sha512_vectors_and_write_export() {
     // 0 leaves -> digest of empty bytes
     assert_eq!(compute_merkle_root_sha256(&[]), encode_hex_lower(&Sha256::digest(b"")));
     assert_eq!(compute_merkle_root_sha512(&[]), encode_hex_lower(&Sha512::digest(b"")));
 
-    // 1 leaf -> digest of leaf string
+    // 1 leaf -> RFC 6962 domain-separated leaf hash: H(0x00 || leaf)
     let l1 = vec!["leaf-a".to_string()];
-    assert_eq!(compute_merkle_root_sha256(&l1), sha256_hex(b"leaf-a"));
-    assert_eq!(compute_merkle_root_sha512(&l1), sha512_hex(b"leaf-a"));
+    assert_eq!(
+        compute_merkle_root_sha256(&l1),
+        encode_hex_lower(&rfc6962_leaf_sha256(b"leaf-a"))
+    );
+    assert_eq!(
+        compute_merkle_root_sha512(&l1),
+        encode_hex_lower(&rfc6962_leaf_sha512(b"leaf-a"))
+    );
+    // Domain separation ensures leaf hash differs from raw unprefixed hash
+    assert_ne!(compute_merkle_root_sha256(&l1), sha256_hex(b"leaf-a"));
+    assert_ne!(compute_merkle_root_sha512(&l1), sha512_hex(b"leaf-a"));
 
-    // 2 leaves
-    let h0 = Sha256::digest(b"a").to_vec();
-    let h1 = Sha256::digest(b"b").to_vec();
-    let mut pair = Sha256::new();
-    pair.update(&h0);
-    pair.update(&h1);
+    // 2 leaves -> H(0x01 || H(0x00 || a) || H(0x00 || b))
+    let h0 = rfc6962_leaf_sha256(b"a");
+    let h1 = rfc6962_leaf_sha256(b"b");
+    let n01 = rfc6962_node_sha256(&h0, &h1);
     assert_eq!(
         compute_merkle_root_sha256(&["a".into(), "b".into()]),
-        encode_hex_lower(&pair.finalize())
+        encode_hex_lower(&n01)
     );
 
-    // 3 leaves (odd-leaf duplication)
-    let h2 = Sha256::digest(b"c").to_vec();
-    let mut p01 = Sha256::new();
-    p01.update(&h0);
-    p01.update(&h1);
-    let n01 = p01.finalize().to_vec();
-    let mut p22 = Sha256::new();
-    p22.update(&h2);
-    p22.update(&h2);
-    let n22 = p22.finalize().to_vec();
-    let mut root = Sha256::new();
-    root.update(&n01);
-    root.update(&n22);
+    // 3 leaves -> odd trailing leaf promoted without duplication: H(0x01 || H(0x01 || h0 || h1) || h2)
+    let h2 = rfc6962_leaf_sha256(b"c");
+    let root_3 = rfc6962_node_sha256(&n01, &h2);
     assert_eq!(
         compute_merkle_root_sha256(&["a".into(), "b".into(), "c".into()]),
-        encode_hex_lower(&root.finalize())
+        encode_hex_lower(&root_3)
     );
 
     // write_table_export round-trip
@@ -218,11 +238,152 @@ fn merkle_sha256_and_sha512_vectors_and_write_export() {
         manifest.merkle_root_sha512,
         compute_merkle_root_sha512(&[manifest.leaves[0].sha512.clone()])
     );
+    assert_eq!(
+        manifest.metadata_merkle_root_sha256,
+        Some(compute_metadata_merkle_root_sha256(&manifest.leaves))
+    );
+    verify_custody_manifest(&manifest).unwrap();
 
     write_custody_manifest_json(&manifest, &manifest_path).unwrap();
     let manifest_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     assert_eq!(manifest_json["merkle_root_sha256"], manifest.merkle_root_sha256);
     assert_eq!(manifest_json["merkle_root_sha512"], manifest.merkle_root_sha512);
+    assert_eq!(
+        manifest_json["metadata_merkle_root_sha256"],
+        manifest.metadata_merkle_root_sha256.as_deref().unwrap()
+    );
+}
+
+#[test]
+fn merkle_odd_promotion_and_second_preimage_resistance() {
+    // [A, B, C] must NEVER collide with [A, B, C, C] (prevents CVE-2012-2459 style duplication attacks)
+    let abc = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+    let abcc = vec!["A".to_string(), "B".to_string(), "C".to_string(), "C".to_string()];
+    assert_ne!(compute_merkle_root_sha256(&abc), compute_merkle_root_sha256(&abcc));
+    assert_ne!(compute_merkle_root_sha512(&abc), compute_merkle_root_sha512(&abcc));
+
+    // Also verify 5 vs 6 leaves where odd node promotes across multiple layers
+    let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| s.to_string()).collect();
+    let six: Vec<String> = ["A", "B", "C", "D", "E", "E"].iter().map(|s| s.to_string()).collect();
+    assert_ne!(compute_merkle_root_sha256(&five), compute_merkle_root_sha256(&six));
+    assert_ne!(compute_merkle_root_sha512(&five), compute_merkle_root_sha512(&six));
+
+    // Second-preimage resistance: internal nodes hash 0x01 || left || right whereas leaves hash 0x00 || leaf,
+    // so a 2-leaf tree [a, b] cannot collide with a 1-leaf tree whose payload mimics concatenated child digests.
+    let h_a = rfc6962_leaf_sha256(b"a");
+    let h_b = rfc6962_leaf_sha256(b"b");
+    let root_ab = compute_merkle_root_sha256(&["a".into(), "b".into()]);
+    let mut unprefixed_concat = Sha256::new();
+    unprefixed_concat.update(&h_a);
+    unprefixed_concat.update(&h_b);
+    assert_ne!(root_ab, encode_hex_lower(&unprefixed_concat.finalize()));
+
+    // Even if an attacker feeds a leaf starting with 0x01, leaf hashing prepends 0x00 first.
+    let forged_leaf = format!("\x01{}{}", encode_hex_lower(&h_a), encode_hex_lower(&h_b));
+    assert_ne!(root_ab, compute_merkle_root_sha256(&[forged_leaf]));
+}
+
+#[test]
+fn verify_custody_manifest_accepts_valid_and_detects_metadata_tampering() {
+    let leaves = vec![
+        CustodyLeaf {
+            index: 0,
+            path: "reports/a.csv".to_string(),
+            size_bytes: 128,
+            sha256: sha256_hex(b"alpha"),
+            sha512: sha512_hex(b"alpha"),
+        },
+        CustodyLeaf {
+            index: 1,
+            path: "reports/b.csv".to_string(),
+            size_bytes: 256,
+            sha256: sha256_hex(b"beta"),
+            sha512: sha512_hex(b"beta"),
+        },
+        CustodyLeaf {
+            index: 2,
+            path: "reports/c.csv".to_string(),
+            size_bytes: 512,
+            sha256: sha256_hex(b"gamma"),
+            sha512: sha512_hex(b"gamma"),
+        },
+    ];
+    let manifest = build_custody_manifest("guap-test", "0.1.0", leaves);
+    assert!(manifest.metadata_merkle_root_sha256.is_some());
+    verify_custody_manifest(&manifest).unwrap();
+
+    // Legacy manifests without metadata_merkle_root_sha256 deserialize and verify cleanly
+    let mut legacy_json = serde_json::to_value(&manifest).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("metadata_merkle_root_sha256");
+    let legacy: CustodyManifest = serde_json::from_value(legacy_json).unwrap();
+    assert!(legacy.metadata_merkle_root_sha256.is_none());
+    verify_custody_manifest(&legacy).unwrap();
+
+    // 1. Tampered artifact_count
+    let mut m = manifest.clone();
+    m.artifact_count += 1;
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 2. Tampered total_bytes
+    let mut m = manifest.clone();
+    m.total_bytes += 1;
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 3. Non-sequential leaf index
+    let mut m = manifest.clone();
+    m.leaves[1].index = 99;
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 4. Tampered leaf path (merkle_root_sha256/512 unchanged, caught by metadata_merkle_root_sha256)
+    let mut m = manifest.clone();
+    m.leaves[0].path = "reports/spoofed.csv".to_string();
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("metadata_merkle_root_sha256"));
+
+    // 5. Tampered leaf size_bytes with matching total_bytes shift (caught by metadata_merkle_root_sha256)
+    let mut m = manifest.clone();
+    m.leaves[0].size_bytes += 10;
+    m.leaves[1].size_bytes -= 10;
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("metadata_merkle_root_sha256"));
+
+    // 6. Tampered merkle_root_sha256
+    let mut m = manifest.clone();
+    m.merkle_root_sha256 = sha256_hex(b"forged");
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 7. Tampered merkle_root_sha512
+    let mut m = manifest.clone();
+    m.merkle_root_sha512 = sha512_hex(b"forged");
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 8. Tampered metadata_merkle_root_sha256
+    let mut m = manifest.clone();
+    m.metadata_merkle_root_sha256 = Some(sha256_hex(b"forged-meta"));
+    assert!(verify_custody_manifest(&m).is_err());
+
+    // 9. Delimiter collision resistance: pipes inside paths cannot collide with adjacent fields
+    let leaf_pipe_a = CustodyLeaf {
+        index: 0,
+        path: "dir|10".to_string(),
+        size_bytes: 20,
+        sha256: "aa".to_string(),
+        sha512: "bb".to_string(),
+    };
+    let leaf_pipe_b = CustodyLeaf {
+        index: 0,
+        path: "dir".to_string(),
+        size_bytes: 1020,
+        sha256: "aa".to_string(),
+        sha512: "bb".to_string(),
+    };
+    assert_ne!(
+        compute_metadata_merkle_root_sha256(&[leaf_pipe_a]),
+        compute_metadata_merkle_root_sha256(&[leaf_pipe_b])
+    );
 }
 
 #[test]

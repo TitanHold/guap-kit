@@ -17,7 +17,8 @@ use thiserror::Error;
 pub use csv_tsv::neutralize_spreadsheet_cell;
 pub use custody::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    encode_hex_lower, hash_file_streaming, sha256_hex, sha512_hex, write_custody_manifest_json,
+    compute_metadata_merkle_root_sha256, encode_hex_lower, hash_file_streaming, sha256_hex, sha512_hex,
+    verify_custody_manifest, write_custody_manifest_json,
 };
 pub use html::escape_html;
 pub use markdown::escape_markdown_cell;
@@ -113,6 +114,9 @@ pub enum ExportError {
 
     #[error("UTF-8 encoding error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
+
+    #[error("custody manifest verification failed: {0}")]
+    CustodyVerification(String),
 }
 
 pub fn export_table(data: &TableData, format: ExportFormat, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
