@@ -3,7 +3,7 @@
 Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/adpaolucci/guap-kit/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.88%2B)-orange.svg)](Cargo.toml)
+[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
 [![Workspace: 5 Crates](https://img.shields.io/badge/Workspace-5%20Crates-emerald.svg)](Cargo.toml)
 [![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
@@ -27,7 +27,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 
 ```text
 guap-kit/
-├── Cargo.toml                  # Workspace root (5 crates, resolver = "2", edition 2024, MSRV 1.88, Apache-2.0)
+├── Cargo.toml                  # Workspace root (5 crates, resolver = "2", edition 2024, MSRV 1.89, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & security advisory policy
 ├── rustfmt.toml                # Shared workspace formatting configuration
 ├── LICENSE / NOTICE            # Apache-2.0 license & attribution notices
