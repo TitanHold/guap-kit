@@ -17,7 +17,7 @@ use thiserror::Error;
 pub use csv_tsv::neutralize_spreadsheet_cell;
 pub use custody::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    encode_hex_lower, sha256_hex, sha512_hex, write_custody_manifest_json,
+    encode_hex_lower, hash_file_streaming, sha256_hex, sha512_hex, write_custody_manifest_json,
 };
 pub use html::escape_html;
 pub use markdown::escape_markdown_cell;

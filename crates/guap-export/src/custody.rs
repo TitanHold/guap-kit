@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -43,6 +44,34 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn sha512_hex(data: &[u8]) -> String {
     encode_hex_lower(&Sha512::digest(data))
+}
+
+/// Stream-hash a file in 64 KiB chunks into simultaneous SHA-256 and SHA-512 digests
+/// so multi-gigabyte artifacts (such as GGUF models) never cause OOM spikes.
+pub fn hash_file_streaming(path: &Path) -> Result<(u64, String, String), ExportError> {
+    let mut file = File::open(path)?;
+    let mut hasher_256 = Sha256::new();
+    let mut hasher_512 = Sha512::new();
+    let mut buf = [0u8; 65_536];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        total_bytes = total_bytes.saturating_add(read as u64);
+        hasher_256.update(&buf[..read]);
+        hasher_512.update(&buf[..read]);
+    }
+
+    Ok((
+        total_bytes,
+        encode_hex_lower(&hasher_256.finalize()),
+        encode_hex_lower(&hasher_512.finalize()),
+    ))
 }
 
 fn compute_merkle_root<D: Digest>(leaves: &[String]) -> String {

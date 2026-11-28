@@ -78,6 +78,7 @@ impl ActionCommand for MutatingAction {
         Ok(json!({
             "executed": !dry_run,
             "dry_run": dry_run,
+            "had_confirm_destructive": args.get("confirm_destructive").is_some(),
             "path": path,
             "risk": self.risk,
         }))
@@ -232,7 +233,7 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
         .unwrap();
     assert_eq!(ro["result"]["isError"], false);
 
-    // Mutating & PrivilegedMutating blocked in ReadOnlyOnly even with confirm_destructive=true
+    // Mutating & PrivilegedMutating blocked in ReadOnlyOnly even with confirm_destructive=true or dry_run=true
     for action in ["set_value", "purge_system"] {
         let denied = reg
             .handle_jsonrpc_request(&json!({
@@ -246,6 +247,19 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
             }))
             .unwrap();
         assert_eq!(denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+        let denied_dry = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": action,
+                    "arguments": { "path": "C:\\tmp", "dry_run": true }
+                }
+            }))
+            .unwrap();
+        assert_eq!(denied_dry["error"]["code"], JsonRpcError::POLICY_DENIED);
     }
 
     // Switch to AllowMutating
@@ -267,8 +281,76 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
         assert_eq!(denied["error"]["code"], JsonRpcError::POLICY_DENIED);
     }
 
-    // With confirm_destructive: true -> succeeds
-    let allowed = reg
+    // With dry_run: true -> succeeds under AllowMutating without confirm_destructive
+    let dry_preview = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "dry_run": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_preview["result"]["isError"], false);
+    let preview_body: Value =
+        serde_json::from_str(dry_preview["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(preview_body["dry_run"], true);
+    assert_eq!(preview_body["executed"], false);
+    assert_eq!(preview_body["had_confirm_destructive"], false);
+
+    // DryRunOnly allows dry_run=true previews (stripping confirm_destructive) but refuses live execution
+    reg.set_policy(PolicyMode::DryRunOnly);
+    let dry_only_ok = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "dry_run": true, "confirm_destructive": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_ok["result"]["isError"], false);
+    let dry_only_body: Value =
+        serde_json::from_str(dry_only_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dry_only_body["dry_run"], true);
+    assert_eq!(dry_only_body["executed"], false);
+    assert_eq!(dry_only_body["had_confirm_destructive"], false);
+
+    let dry_only_denied = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "confirm_destructive": true, "dry_run": false }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    let dry_only_bad_type = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "dry_run": "true" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_bad_type["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Switch back to AllowMutating for confirmed execution check
+    reg.set_policy(PolicyMode::AllowMutating);
+
+    // With dry_run: true + confirm_destructive: true -> dry_run wins and confirm_destructive is stripped
+    let allowed_dry = reg
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -279,10 +361,30 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
             }
         }))
         .unwrap();
-    assert_eq!(allowed["result"]["isError"], false);
-    let body: Value = serde_json::from_str(allowed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(allowed_dry["result"]["isError"], false);
+    let body: Value = serde_json::from_str(allowed_dry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["dry_run"], true);
     assert_eq!(body["executed"], false);
+    assert_eq!(body["had_confirm_destructive"], false);
+
+    // Confirmed live execution (dry_run=false, confirm_destructive=true) succeeds under AllowMutating
+    let allowed_live = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "confirm_destructive": true, "dry_run": false }
+            }
+        }))
+        .unwrap();
+    assert_eq!(allowed_live["result"]["isError"], false);
+    let live_body: Value =
+        serde_json::from_str(allowed_live["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(live_body["dry_run"], false);
+    assert_eq!(live_body["executed"], true);
+    assert_eq!(live_body["had_confirm_destructive"], true);
 }
 
 #[test]
@@ -378,6 +480,21 @@ fn non_read_only_table_provider_exposes_confirm_destructive_and_enforces_32003()
         }))
         .unwrap();
     assert_eq!(denied_ro["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Blocked under DryRunOnly even with dry_run=true and confirm_destructive=true (tables lack dry_run semantics)
+    reg.set_policy(PolicyMode::DryRunOnly);
+    let denied_dry_only = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "mutating_proc",
+                "arguments": { "dry_run": true, "confirm_destructive": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(denied_dry_only["error"]["code"], JsonRpcError::POLICY_DENIED);
 
     // Under AllowMutating, missing confirm_destructive=true returns -32003
     reg.set_policy(PolicyMode::AllowMutating);

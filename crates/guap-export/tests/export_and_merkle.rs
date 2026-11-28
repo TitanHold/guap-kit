@@ -1,7 +1,8 @@
 use chrono::{TimeZone, Utc};
 use guap_export::{
     ExportFormat, ExportOptions, compute_merkle_root_sha256, compute_merkle_root_sha512, encode_hex_lower,
-    export_table, neutralize_spreadsheet_cell, sha256_hex, sha512_hex, write_custody_manifest_json, write_table_export,
+    export_table, hash_file_streaming, neutralize_spreadsheet_cell, sha256_hex, sha512_hex,
+    write_custody_manifest_json, write_table_export,
 };
 use guap_table::{CellValue, ColumnDef, ColumnType, Row, TableData, TableSchema};
 use sha2::{Digest, Sha256, Sha512};
@@ -222,4 +223,29 @@ fn merkle_sha256_and_sha512_vectors_and_write_export() {
     let manifest_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     assert_eq!(manifest_json["merkle_root_sha256"], manifest.merkle_root_sha256);
     assert_eq!(manifest_json["merkle_root_sha512"], manifest.merkle_root_sha512);
+}
+
+#[test]
+fn hash_file_streaming_matches_in_memory_digests_across_multiple_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Empty file
+    let empty_path = tmp.path().join("empty.bin");
+    std::fs::write(&empty_path, b"").unwrap();
+    let (empty_len, empty_256, empty_512) = hash_file_streaming(&empty_path).unwrap();
+    assert_eq!(empty_len, 0);
+    assert_eq!(empty_256, sha256_hex(b""));
+    assert_eq!(empty_512, sha512_hex(b""));
+
+    // Multi-chunk file (> 2 * 64 KiB)
+    let payload: Vec<u8> = (0..150_000usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let big_path = tmp.path().join("multi_chunk.gguf");
+    std::fs::write(&big_path, &payload).unwrap();
+    let (big_len, big_256, big_512) = hash_file_streaming(&big_path).unwrap();
+    assert_eq!(big_len, payload.len() as u64);
+    assert_eq!(big_256, sha256_hex(&payload));
+    assert_eq!(big_512, sha512_hex(&payload));
+
+    // Missing file returns an error
+    assert!(hash_file_streaming(&tmp.path().join("missing.bin")).is_err());
 }

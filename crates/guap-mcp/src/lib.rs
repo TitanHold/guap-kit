@@ -28,6 +28,7 @@ impl ActionRiskLevel {
 pub enum PolicyMode {
     #[default]
     ReadOnlyOnly,
+    DryRunOnly,
     AllowMutating,
 }
 
@@ -290,7 +291,7 @@ impl McpServerRegistry {
 
         if let Some(provider) = self.tables.get(name) {
             if !provider.is_read_only() {
-                self.enforce_mutating_gate(name, &normalized_args)?;
+                self.enforce_mutating_gate(name, &normalized_args, false)?;
             }
             let schema = provider.schema();
             let query = parse_table_query(&schema, &normalized_args)?;
@@ -299,22 +300,40 @@ impl McpServerRegistry {
         }
 
         if let Some(action) = self.actions.get(name) {
-            if action.risk_level().is_mutating() {
-                self.enforce_mutating_gate(name, &normalized_args)?;
-            }
             let dry_run = normalized_args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-            return action.execute(&normalized_args, dry_run).map_err(JsonRpcError::from);
+            if action.risk_level().is_mutating() {
+                self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
+            }
+            let mut exec_args = normalized_args;
+            if (dry_run || self.policy != PolicyMode::AllowMutating)
+                && let Some(obj) = exec_args.as_object_mut()
+            {
+                obj.remove("confirm_destructive");
+            }
+            return action.execute(&exec_args, dry_run).map_err(JsonRpcError::from);
         }
 
         Err(JsonRpcError::method_not_found(format!("unknown tool '{name}'")))
     }
 
-    fn enforce_mutating_gate(&self, tool_name: &str, args: &Value) -> Result<(), JsonRpcError> {
+    fn enforce_mutating_gate(&self, tool_name: &str, args: &Value, dry_run: bool) -> Result<(), JsonRpcError> {
         match self.policy {
             PolicyMode::ReadOnlyOnly => Err(JsonRpcError::policy_denied(format!(
                 "SAFETY REFUSAL: tool '{tool_name}' is mutating and blocked under ReadOnlyOnly policy"
             ))),
+            PolicyMode::DryRunOnly => {
+                if dry_run {
+                    Ok(())
+                } else {
+                    Err(JsonRpcError::policy_denied(format!(
+                        "SAFETY REFUSAL: tool '{tool_name}' requires dry_run=true under DryRunOnly policy"
+                    )))
+                }
+            }
             PolicyMode::AllowMutating => {
+                if dry_run {
+                    return Ok(());
+                }
                 let confirmed = args
                     .get("confirm_destructive")
                     .and_then(Value::as_bool)
