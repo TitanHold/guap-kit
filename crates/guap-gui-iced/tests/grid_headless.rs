@@ -115,13 +115,13 @@ fn iced_grid_renders_beyond_eight_columns_and_exports_all_formats() {
     let mut grid = IcedDataGrid::new(vec![provider]).with_export_dir(tmp.path());
     assert_eq!(grid.columns().len(), 12);
 
-    // Wide-table (>8 columns) view() renders cleanly with horizontal+vertical scrollbars
-    let _wide_view = grid.view();
-
     // TSV, JSONL, and HTML-Vertical export parity
     for fmt in [ExportFormat::Tsv, ExportFormat::Jsonl, ExportFormat::HtmlVertical] {
         let _ = grid.update(DataGridMessage::Export(fmt));
         assert!(grid.last_error().is_none(), "export {fmt} failed");
         assert!(tmp.path().join(format!("wide_tool.{}", fmt.extension())).is_file());
     }
+
+    // Wide-table (>8 columns) view() renders cleanly with horizontal+vertical scrollbars
+    let _wide_view = grid.view();
 }
