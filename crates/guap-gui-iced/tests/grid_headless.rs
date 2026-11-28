@@ -96,3 +96,32 @@ fn iced_grid_25k_paginated_and_all_messages_headless() {
     // Ensure view() builds widget tree without panicking
     let _element = grid.view();
 }
+
+#[test]
+fn iced_grid_renders_beyond_eight_columns_and_exports_all_formats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cols: Vec<ColumnDef> = (0..12)
+        .map(|i| ColumnDef::new(format!("col_{i}"), format!("Column {i}"), ColumnType::Text))
+        .collect();
+    let schema = TableSchema::new("wide_tool", "Wide 12-Col Tool", cols);
+    let cells: Vec<CellValue> = (0..12).map(|i| CellValue::Text(format!("val-{i}"))).collect();
+    let provider = Arc::new(InMemoryTableProvider::new(
+        "wide_tool",
+        "Wide 12-Col Tool",
+        schema,
+        vec![Row::new(1, cells)],
+    ));
+
+    let mut grid = IcedDataGrid::new(vec![provider]).with_export_dir(tmp.path());
+    assert_eq!(grid.columns().len(), 12);
+
+    // Wide-table (>8 columns) view() renders cleanly with horizontal+vertical scrollbars
+    let _wide_view = grid.view();
+
+    // TSV, JSONL, and HTML-Vertical export parity
+    for fmt in [ExportFormat::Tsv, ExportFormat::Jsonl, ExportFormat::HtmlVertical] {
+        let _ = grid.update(DataGridMessage::Export(fmt));
+        assert!(grid.last_error().is_none(), "export {fmt} failed");
+        assert!(tmp.path().join(format!("wide_tool.{}", fmt.extension())).is_file());
+    }
+}

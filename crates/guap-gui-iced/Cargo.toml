@@ -6,6 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+publish = false
 description = "Reusable cross-platform Iced 0.14 paginated data-grid and hex/JSON inspector for GUAP suites"
 
 [dependencies]

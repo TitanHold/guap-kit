@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use guap_mcp::{
     ActionCommand, ActionRiskLevel, JsonRpcError, MCP_PROTOCOL_VERSION, McpServerRegistry, McpToolError, PolicyMode,
+    RollbackSnapshot, RollbackStore,
 };
 use guap_table::{
     CellValue, ColumnDef, ColumnType, InMemoryTableProvider, Row, TableData, TableError, TableProvider, TableQuery,
@@ -344,10 +345,38 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
             }
         }))
         .unwrap();
-    assert_eq!(dry_only_bad_type["error"]["code"], JsonRpcError::POLICY_DENIED);
+    assert_eq!(dry_only_bad_type["error"]["code"], JsonRpcError::INVALID_PARAMS);
 
     // Switch back to AllowMutating for confirmed execution check
     reg.set_policy(PolicyMode::AllowMutating);
+
+    // Non-boolean dry_run MUST return -32602 even when confirm_destructive=true under AllowMutating
+    let live_bad_dry_run = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "dry_run": "true", "confirm_destructive": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(live_bad_dry_run["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
+    // Non-boolean confirm_destructive MUST also return -32602 under AllowMutating
+    let live_bad_confirm = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 45,
+            "method": "tools/call",
+            "params": {
+                "name": "purge_system",
+                "arguments": { "path": "C:\\tmp", "confirm_destructive": "true" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(live_bad_confirm["error"]["code"], JsonRpcError::INVALID_PARAMS);
 
     // With dry_run: true + confirm_destructive: true -> dry_run wins and confirm_destructive is stripped
     let allowed_dry = reg
@@ -527,4 +556,125 @@ fn non_read_only_table_provider_exposes_confirm_destructive_and_enforces_32003()
     let payload: Value = serde_json::from_str(allowed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["total_rows"], 1);
     assert_eq!(payload["rows"][0]["id"], 42);
+}
+
+#[test]
+fn notifications_identified_by_missing_id_and_bounded_reader_rejects_oversized_lines() {
+    let reg = build_registry(PolicyMode::ReadOnlyOnly);
+
+    // JSON-RPC 2.0 notification (any method without "id") produces no response
+    assert!(
+        reg.handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "ping"
+        }))
+        .is_none()
+    );
+    assert!(
+        reg.handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "custom/progress",
+            "params": { "pct": 50 }
+        }))
+        .is_none()
+    );
+
+    // Request WITH "id" is NOT a notification even if method starts with "notifications/"
+    let notif_with_id = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "notifications/initialized"
+        }))
+        .unwrap();
+    assert_eq!(notif_with_id["id"], 77);
+    assert_eq!(notif_with_id["error"]["code"], JsonRpcError::METHOD_NOT_FOUND);
+
+    // Request with explicit "id": null is still a request and gets a response
+    let null_id_ping = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "method": "ping"
+        }))
+        .unwrap();
+    assert_eq!(null_id_ping["id"], Value::Null);
+    assert_eq!(null_id_ping["result"], json!({}));
+
+    // Bounded reader rejects oversized line with -32600 and still processes subsequent valid lines
+    let oversized = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{}"}}}}"#,
+        "x".repeat(512)
+    );
+    let stream = format!("{oversized}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}\n");
+    let mut output = Vec::new();
+    reg.serve_reader_writer_with_limit(Cursor::new(stream.as_bytes()), &mut output, 128)
+        .unwrap();
+    let out_str = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let r1: Value = serde_json::from_str(lines[0]).unwrap();
+    let r2: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(r1["error"]["code"], JsonRpcError::INVALID_REQUEST);
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["result"], json!({}));
+}
+
+#[test]
+fn duplicate_table_and_action_names_cannot_shadow_each_other() {
+    let mut reg = build_registry(PolicyMode::AllowMutating);
+    let initial_count = reg.list_tools().as_array().unwrap().len();
+
+    // Action colliding with existing table "proc_list" is rejected
+    let colliding_action = Arc::new(MutatingAction {
+        risk: ActionRiskLevel::Mutating,
+        id: "proc_list",
+    });
+    assert!(reg.try_register_action(colliding_action.clone()).is_err());
+    reg.register_action(colliding_action);
+
+    // Table colliding with existing action "set_value" is rejected
+    let colliding_table = Arc::new(InMemoryTableProvider::new(
+        "set_value",
+        "Colliding table",
+        TableSchema::new(
+            "set_value",
+            "Colliding",
+            vec![ColumnDef::new("id", "ID", ColumnType::Uint)],
+        ),
+        Vec::new(),
+    ));
+    assert!(reg.try_register_table(colliding_table.clone()).is_err());
+    reg.register_table(colliding_table);
+
+    // tools/list must have no duplicate names and exact original count
+    let tools = reg.list_tools();
+    let arr = tools.as_array().unwrap();
+    assert_eq!(arr.len(), initial_count);
+    let names: std::collections::BTreeSet<&str> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names.len(), initial_count);
+}
+
+#[test]
+fn policy_mode_from_flags_and_rollback_store_contract() {
+    assert_eq!(PolicyMode::from_flags(false, false), PolicyMode::ReadOnlyOnly);
+    assert_eq!(PolicyMode::from_flags(true, false), PolicyMode::AllowMutating);
+    assert_eq!(PolicyMode::from_flags(false, true), PolicyMode::DryRunOnly);
+    // dry_run_only is fail-safer and wins over allow_mutating
+    assert_eq!(PolicyMode::from_flags(true, true), PolicyMode::DryRunOnly);
+    assert!(!PolicyMode::ReadOnlyOnly.allows_dry_run_preview());
+    assert!(PolicyMode::DryRunOnly.allows_dry_run_preview());
+    assert!(!PolicyMode::DryRunOnly.allows_live_mutation());
+    assert!(PolicyMode::AllowMutating.allows_live_mutation());
+
+    let store = RollbackStore::in_memory();
+    let snap = RollbackSnapshot::new(
+        "set_value",
+        "C:\\tmp\\demo.cfg",
+        json!({ "old": "alpha" }),
+        "Restore old=alpha",
+        true,
+    );
+    let saved = store.record(snap.clone()).unwrap();
+    assert_eq!(store.get(&saved.snapshot_id).unwrap(), Some(snap));
 }

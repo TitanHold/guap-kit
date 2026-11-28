@@ -6,6 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+publish = false
 description = "Reusable native Win32 virtual SysListView32 host (winsafe + DWM/UxTheme dark mode) for GUAP suites"
 
 [features]

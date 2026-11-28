@@ -454,7 +454,7 @@ impl IcedDataGrid {
             text_input("Search or regex...", &self.filter_text)
                 .on_input(DataGridMessage::FilterChanged)
                 .size(12)
-                .width(Length::Fixed(240.0)),
+                .width(Length::Fixed(200.0)),
             checkbox(self.use_regex)
                 .label("Regex")
                 .on_toggle(|_| DataGridMessage::ToggleRegex),
@@ -464,11 +464,20 @@ impl IcedDataGrid {
             button(text("CSV").size(11))
                 .on_press(DataGridMessage::Export(ExportFormat::Csv))
                 .style(button::secondary),
+            button(text("TSV").size(11))
+                .on_press(DataGridMessage::Export(ExportFormat::Tsv))
+                .style(button::secondary),
             button(text("JSON").size(11))
                 .on_press(DataGridMessage::Export(ExportFormat::Json))
                 .style(button::secondary),
+            button(text("JSONL").size(11))
+                .on_press(DataGridMessage::Export(ExportFormat::Jsonl))
+                .style(button::secondary),
             button(text("HTML").size(11))
                 .on_press(DataGridMessage::Export(ExportFormat::Html))
+                .style(button::secondary),
+            button(text("HTML-V").size(11))
+                .on_press(DataGridMessage::Export(ExportFormat::HtmlVertical))
                 .style(button::secondary),
             button(text("MD").size(11))
                 .on_press(DataGridMessage::Export(ExportFormat::Markdown))
@@ -480,7 +489,7 @@ impl IcedDataGrid {
                 .on_press(DataGridMessage::ToggleDarkMode)
                 .style(button::secondary),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
 
         let total_pages = self.total_pages();
@@ -507,10 +516,20 @@ impl IcedDataGrid {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let visible_cols = self.data.schema.columns.len().min(8);
+        let col_count = self.data.schema.columns.len();
+        let wide_table = col_count > 8;
+        let table_width: f32 = self
+            .data
+            .schema
+            .columns
+            .iter()
+            .map(|c| f32::from(c.width_hint.clamp(90, 260)))
+            .sum::<f32>()
+            + (col_count.saturating_sub(1) as f32) * 6.0
+            + 16.0;
+
         let mut header_row = row![].spacing(6).align_y(Alignment::Center);
-        for col_idx in 0..visible_cols {
-            let col = &self.data.schema.columns[col_idx];
+        for (col_idx, col) in self.data.schema.columns.iter().enumerate() {
             let mut label = col.label.clone();
             if self.sort_col == Some(col_idx) {
                 label.push_str(match self.sort_dir {
@@ -518,44 +537,71 @@ impl IcedDataGrid {
                     SortDirection::Desc => " v",
                 });
             }
+            let col_width = if wide_table {
+                Length::Fixed(f32::from(col.width_hint.clamp(90, 260)))
+            } else {
+                Length::FillPortion(1)
+            };
             let btn = if col.sortable {
                 button(text(label).size(11))
                     .on_press(DataGridMessage::SortColumn(col_idx))
                     .style(button::text)
-                    .width(Length::FillPortion(1))
+                    .width(col_width)
             } else {
-                button(text(label).size(11))
-                    .style(button::text)
-                    .width(Length::FillPortion(1))
+                button(text(label).size(11)).style(button::text).width(col_width)
             };
             header_row = header_row.push(btn);
         }
 
         let mut rows_col = column![header_row, rule::horizontal(1)].spacing(3);
+        if wide_table {
+            rows_col = rows_col.width(Length::Fixed(table_width));
+        }
         if self.data.rows.is_empty() {
             rows_col = rows_col.push(container(text("No rows match the active filter.").size(13)).padding(12));
         } else {
             for (row_idx, row_item) in self.data.rows.iter().enumerate() {
                 let mut cells_row = row![].spacing(6).align_y(Alignment::Center);
-                for (col_idx, col_def) in self.data.schema.columns.iter().enumerate().take(visible_cols) {
+                for (col_idx, col_def) in self.data.schema.columns.iter().enumerate() {
                     let col_type = col_def.col_type;
                     let cell_str = row_item
                         .cells
                         .get(col_idx)
                         .map(|c| c.format_human(col_type))
                         .unwrap_or_default();
-                    cells_row = cells_row.push(text(cell_str).size(11).width(Length::FillPortion(1)));
+                    let col_width = if wide_table {
+                        Length::Fixed(f32::from(col_def.width_hint.clamp(90, 260)))
+                    } else {
+                        Length::FillPortion(1)
+                    };
+                    cells_row = cells_row.push(text(cell_str).size(11).width(col_width));
                 }
                 let is_selected = self.selected_row == Some(row_idx);
                 let row_btn = button(cells_row)
                     .on_press(DataGridMessage::SelectRow(row_idx))
-                    .width(Length::Fill)
+                    .width(if wide_table {
+                        Length::Fixed(table_width)
+                    } else {
+                        Length::Fill
+                    })
                     .style(if is_selected { button::primary } else { button::text });
                 rows_col = rows_col.push(row_btn);
             }
         }
 
-        let grid_pane = container(scrollable(rows_col).height(Length::Fill))
+        let grid_scroll = if wide_table {
+            scrollable(rows_col)
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::default(),
+                    horizontal: scrollable::Scrollbar::default(),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+        } else {
+            scrollable(rows_col).height(Length::Fill)
+        };
+
+        let grid_pane = container(grid_scroll)
             .width(Length::FillPortion(3))
             .height(Length::Fill)
             .padding(6)

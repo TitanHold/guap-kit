@@ -6,11 +6,14 @@ use std::sync::Arc;
 use guap_export::ExportFormat;
 use guap_mcp::{ActionCommand, ActionRiskLevel};
 use guap_table::TableProvider;
-use serde_json::json;
+use serde_json::Value;
 use winsafe::{self as w, co, gui, msg, prelude::*};
 
 use crate::dialogs::{copy_to_clipboard, pick_save_export};
-use crate::state::{Win32GridState, Win32TableHostConfig, write_utf16_into_buf};
+use crate::state::{
+    Win32GridState, Win32TableHostConfig, format_missing_action_params_message, format_mutating_action_confirm_prompt,
+    truncate_dialog_text, write_utf16_into_buf,
+};
 use crate::theme::{
     DARK_BG, DARK_HEADER_TEXT, DARK_SURFACE, DARK_TEXT, DarkPalette, apply_control_theme, apply_listview_dark_mode,
     apply_title_bar_dark_mode,
@@ -148,7 +151,30 @@ fn load_icon_safe() -> gui::Icon {
     gui::Icon::Idi(co::IDI::APPLICATION)
 }
 
-fn sync_listview_columns_and_rows(list: &gui::ListView, state: &Win32GridState, status: &gui::StatusBar) {
+struct ListViewColumnsSnapshot {
+    columns: Vec<(String, u16)>,
+    row_count: u32,
+    status_message: String,
+}
+
+struct ListViewRowsSnapshot {
+    row_count: u32,
+    status_message: String,
+}
+
+fn sync_listview_columns_and_rows(list: &gui::ListView, state: &RefCell<Win32GridState>, status: &gui::StatusBar) {
+    // Extract an owned snapshot in an inner block so the RefCell borrow drops BEFORE
+    // any synchronous Win32 message (LVM_DELETECOLUMN / LVM_SETITEMCOUNT) that can
+    // re-enter `lvn_item_changed` (`borrow_mut()`).
+    let snap = {
+        let st = state.borrow();
+        ListViewColumnsSnapshot {
+            columns: st.columns().iter().map(|c| (c.label.clone(), c.width_hint)).collect(),
+            row_count: u32::try_from(st.row_count()).unwrap_or(u32::MAX),
+            status_message: st.status_message.clone(),
+        }
+    };
+
     loop {
         let count = list.cols().count().unwrap_or(0);
         if count == 0 {
@@ -159,22 +185,34 @@ fn sync_listview_columns_and_rows(list: &gui::ListView, state: &Win32GridState, 
         }
     }
 
-    for col in state.columns() {
-        let width = gui::dpi_x(i32::from(col.width_hint.max(60)));
-        let _ = list.cols().add(&col.label, width);
+    for (label, width_hint) in &snap.columns {
+        let width = gui::dpi_x(i32::from((*width_hint).max(60)));
+        let _ = list.cols().add(label, width);
     }
 
-    let row_count = u32::try_from(state.row_count()).unwrap_or(u32::MAX);
-    let _ = list.items().set_count(row_count, Some(co::LVSICF::NOINVALIDATEALL));
+    let _ = list
+        .items()
+        .set_count(snap.row_count, Some(co::LVSICF::NOINVALIDATEALL));
     let _ = list.hwnd().InvalidateRect(None, false);
-    status.parts().set_texts(&[Some(&state.status_message)]);
+    status.parts().set_texts(&[Some(&snap.status_message)]);
 }
 
-fn sync_listview_rows_only(list: &gui::ListView, state: &Win32GridState, status: &gui::StatusBar) {
-    let row_count = u32::try_from(state.row_count()).unwrap_or(u32::MAX);
-    let _ = list.items().set_count(row_count, Some(co::LVSICF::NOINVALIDATEALL));
+fn sync_listview_rows_only(list: &gui::ListView, state: &RefCell<Win32GridState>, status: &gui::StatusBar) {
+    // Drop the RefCell borrow BEFORE `LVM_SETITEMCOUNT` can synchronously dispatch
+    // `LVN_ITEMCHANGED` into `lvn_item_changed`.
+    let snap = {
+        let st = state.borrow();
+        ListViewRowsSnapshot {
+            row_count: u32::try_from(st.row_count()).unwrap_or(u32::MAX),
+            status_message: st.status_message.clone(),
+        }
+    };
+
+    let _ = list
+        .items()
+        .set_count(snap.row_count, Some(co::LVSICF::NOINVALIDATEALL));
     let _ = list.hwnd().InvalidateRect(None, false);
-    status.parts().set_texts(&[Some(&state.status_message)]);
+    status.parts().set_texts(&[Some(&snap.status_message)]);
 }
 
 pub fn run_win32_suite(
@@ -348,11 +386,13 @@ pub fn run_win32_suite(
                     });
                 }
             }
-            if !state_c.borrow().providers.is_empty() {
+            let has_providers = !state_c.borrow().providers.is_empty();
+            if has_providers {
                 let _ = unsafe { tool_list_c.hwnd().SendMessage(msg::LbSetCurSel { index: Some(0) }) };
             }
-            sync_listview_columns_and_rows(&list_c, &state_c.borrow(), &status_c);
-            let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            sync_listview_columns_and_rows(&list_c, &state_c, &status_c);
+            let inspector_text = state_c.borrow().format_inspector_crlf();
+            let _ = inspector_c.set_text(&inspector_text);
             Ok(0)
         });
     }
@@ -439,7 +479,10 @@ pub fn run_win32_suite(
                 if !ptr.is_null() && cch_max > 0 {
                     let row_idx = p.item.iItem as usize;
                     let col_idx = p.item.iSubItem as usize;
-                    let text = state_c.borrow().cell_text(row_idx, col_idx);
+                    let text = state_c
+                        .try_borrow()
+                        .map(|st| st.cell_text(row_idx, col_idx))
+                        .unwrap_or_default();
                     let buf = unsafe { slice::from_raw_parts_mut(ptr, cch_max as usize) };
                     write_utf16_into_buf(&text, buf);
                 }
@@ -454,8 +497,9 @@ pub fn run_win32_suite(
         let list_c = list.clone();
         let status_c = status.clone();
         list.on().lvn_column_click(move |p| {
-            if p.iSubItem >= 0 && state_c.borrow_mut().toggle_sort(p.iSubItem as usize) {
-                sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            let sorted = p.iSubItem >= 0 && state_c.borrow_mut().toggle_sort(p.iSubItem as usize);
+            if sorted {
+                sync_listview_rows_only(&list_c, &state_c, &status_c);
             }
             Ok(())
         });
@@ -473,11 +517,13 @@ pub fn run_win32_suite(
                     relationship: co::LVNI::SELECTED,
                 })
             };
-            {
-                let mut st = state_c.borrow_mut();
+            if let Ok(mut st) = state_c.try_borrow_mut() {
                 st.selected_row = sel.map(|idx| idx as usize);
             }
-            let text = state_c.borrow().format_inspector_crlf();
+            let text = state_c
+                .try_borrow()
+                .map(|st| st.format_inspector_crlf())
+                .unwrap_or_default();
             let _ = inspector_c.set_text(&text);
             Ok(())
         });
@@ -491,11 +537,12 @@ pub fn run_win32_suite(
         let inspector_c = inspector.clone();
         let status_c = status.clone();
         tool_list.on().lbn_sel_change(move || {
-            if let Some(idx) = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) }
-                && state_c.borrow_mut().select_tool(idx as usize)
-            {
-                sync_listview_columns_and_rows(&list_c, &state_c.borrow(), &status_c);
-                let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            let selected = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) };
+            let changed = selected.is_some_and(|idx| state_c.borrow_mut().select_tool(idx as usize));
+            if changed {
+                sync_listview_columns_and_rows(&list_c, &state_c, &status_c);
+                let inspector_text = state_c.borrow().format_inspector_crlf();
+                let _ = inspector_c.set_text(&inspector_text);
             }
             Ok(())
         });
@@ -510,7 +557,7 @@ pub fn run_win32_suite(
         filter_edit.on().en_change(move || {
             let text = filter_edit_c.text().unwrap_or_default();
             state_c.borrow_mut().set_filter(text);
-            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            sync_listview_rows_only(&list_c, &state_c, &status_c);
             Ok(())
         });
     }
@@ -524,7 +571,7 @@ pub fn run_win32_suite(
         chk_regex.on().bn_clicked(move || {
             let checked = chk_regex_c.is_checked();
             state_c.borrow_mut().set_use_regex(checked);
-            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            sync_listview_rows_only(&list_c, &state_c, &status_c);
             Ok(())
         });
     }
@@ -536,7 +583,7 @@ pub fn run_win32_suite(
         let status_c = status.clone();
         btn_refresh.on().bn_clicked(move || {
             state_c.borrow_mut().refresh();
-            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            sync_listview_rows_only(&list_c, &state_c, &status_c);
             Ok(())
         });
     }
@@ -580,7 +627,13 @@ pub fn run_win32_suite(
         };
         let default_name = format!("{tool_id}.{}", fmt.extension());
         if let Ok(Some(path)) = pick_save_export(wnd_ref.hwnd(), &default_name, fmt, default_dir.as_deref()) {
-            match state_ref.borrow().export_to_path(&path, fmt) {
+            // Evaluate export_to_path in an inner scope so the Ref<Win32GridState> drops
+            // BEFORE any modal MessageBox or StatusBar Win32 message call.
+            let export_result = {
+                let st = state_ref.borrow();
+                st.export_to_path(&path, fmt)
+            };
+            match export_result {
                 Ok(manifest) => {
                     let msg_txt = format!(
                         "Exported {} (Merkle SHA-256: {}...)",
@@ -643,7 +696,7 @@ pub fn run_win32_suite(
         let status_c = status.clone();
         wnd.on().wm_command(IDM_VIEW_REFRESH, co::CMD::Menu, move || {
             state_c.borrow_mut().refresh();
-            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            sync_listview_rows_only(&list_c, &state_c, &status_c);
             Ok(())
         });
     }
@@ -656,7 +709,8 @@ pub fn run_win32_suite(
                 let mut st = state_c.borrow_mut();
                 st.show_hex_pane = !st.show_hex_pane;
             }
-            let _ = inspector_c.set_text(&state_c.borrow().format_inspector_crlf());
+            let inspector_text = state_c.borrow().format_inspector_crlf();
+            let _ = inspector_c.set_text(&inspector_text);
             Ok(())
         });
     }
@@ -670,45 +724,104 @@ pub fn run_win32_suite(
             let next = !state_c.borrow().use_regex;
             chk_regex_c.set_check(next);
             state_c.borrow_mut().set_use_regex(next);
-            sync_listview_rows_only(&list_c, &state_c.borrow(), &status_c);
+            sync_listview_rows_only(&list_c, &state_c, &status_c);
             Ok(())
         });
     }
 
-    // Dynamic ActionCommands menu handlers
+    // Dynamic ActionCommands menu handlers: bind selected-row parameters, enforce dry-run preview
+    // + explicit operator confirmation for mutating actions, and refresh the grid on success.
     let action_count = state.borrow().actions.len().min(MAX_ACTION_MENU_ITEMS);
     for idx in 0..action_count {
         let cmd_id = IDM_ACTION_BASE + (idx as u16);
         let wnd_c = wnd.clone();
         let state_c = state.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
         let status_c = status.clone();
         wnd.on().wm_command(cmd_id, co::CMD::Menu, move || {
-            let action = state_c.borrow().actions[idx].clone();
-            if action.risk_level().is_mutating() {
-                let prompt = format!(
-                    "Execute mutating action '{}'?\n\n{}",
-                    action.command_id(),
-                    action.description()
+            let (action, bound, has_selected_row, active_tool) = {
+                let st = state_c.borrow();
+                let action = st.actions[idx].clone();
+                let bound = st.bind_action_args(action.as_ref());
+                let has_selected_row = st.selected_row.is_some();
+                let active_tool = st.active_tool_id().map(str::to_string);
+                (action, bound, has_selected_row, active_tool)
+            };
+
+            if !bound.missing_required.is_empty() {
+                let msg_text = format_missing_action_params_message(
+                    action.as_ref(),
+                    &bound.missing_required,
+                    has_selected_row,
+                    active_tool.as_deref(),
                 );
-                let resp =
-                    wnd_c
-                        .hwnd()
-                        .MessageBox(&prompt, "Confirm Mutating Action", co::MB::YESNO | co::MB::ICONWARNING)?;
+                status_c.parts().set_texts(&[Some(format!(
+                    "Action '{}' requires: {}",
+                    action.command_id(),
+                    bound.missing_required.join(", ")
+                ))]);
+                let _ = wnd_c
+                    .hwnd()
+                    .MessageBox(&msg_text, action.command_id(), co::MB::OK | co::MB::ICONINFORMATION);
+                return Ok(());
+            }
+
+            let mut exec_map = bound.args;
+            if action.risk_level().is_mutating() {
+                let preview_args = Value::Object(exec_map.clone());
+                let preview_val = match action.execute(&preview_args, true) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        status_c
+                            .parts()
+                            .set_texts(&[Some(format!("Action '{}' dry-run preview failed", action.command_id()))]);
+                        let _ = wnd_c.hwnd().MessageBox(
+                            &format!("Action '{}' dry-run preview failed:\n{err}", action.command_id()),
+                            "Dry-Run Preview Error",
+                            co::MB::OK | co::MB::ICONERROR,
+                        );
+                        return Ok(());
+                    }
+                };
+
+                let prompt = format_mutating_action_confirm_prompt(action.as_ref(), &preview_val);
+                let resp = wnd_c.hwnd().MessageBox(
+                    &prompt,
+                    "Confirm Mutating Action",
+                    co::MB::YESNO | co::MB::ICONWARNING | co::MB::DEFBUTTON2,
+                )?;
                 if resp != co::DLGID::YES {
+                    status_c.parts().set_texts(&[Some(format!(
+                        "Action '{}' cancelled after dry-run preview",
+                        action.command_id()
+                    ))]);
                     return Ok(());
                 }
+                exec_map.insert("confirm_destructive".to_string(), Value::Bool(true));
             }
-            match action.execute(&json!({ "confirm_destructive": true }), false) {
+
+            let exec_args = Value::Object(exec_map);
+            match action.execute(&exec_args, false) {
                 Ok(val) => {
+                    state_c.borrow_mut().refresh();
+                    sync_listview_rows_only(&list_c, &state_c, &status_c);
+                    let inspector_text = state_c.borrow().format_inspector_crlf();
+                    let _ = inspector_c.set_text(&inspector_text);
+
                     let done_msg = format!("Action '{}' completed", action.command_id());
                     status_c.parts().set_texts(&[Some(done_msg)]);
+                    let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     let _ = wnd_c.hwnd().MessageBox(
-                        &serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                        &truncate_dialog_text(&pretty, 3000),
                         action.command_id(),
                         co::MB::OK | co::MB::ICONINFORMATION,
                     );
                 }
                 Err(err) => {
+                    status_c
+                        .parts()
+                        .set_texts(&[Some(format!("Action '{}' failed", action.command_id()))]);
                     let _ = wnd_c.hwnd().MessageBox(
                         &format!("Action '{}' failed: {err}", action.command_id()),
                         "Action Error",

@@ -6,6 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+publish = false
 description = "Reusable MCP JSON-RPC 2.0 (2024-11-05) stdio registry exposing guap-table providers and policy-gated ActionCommands"
 
 [dependencies]

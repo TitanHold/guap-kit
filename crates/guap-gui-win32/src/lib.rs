@@ -23,7 +23,7 @@ mod host;
 #[cfg(all(windows, feature = "native-host", not(test)))]
 mod theme;
 
-pub use state::{Win32GridState, Win32TableHostConfig, format_hex_dump, write_utf16_into_buf};
+pub use state::{BoundActionArgs, Win32GridState, Win32TableHostConfig, format_hex_dump, write_utf16_into_buf};
 
 #[cfg(all(windows, feature = "native-host", not(test)))]
 pub use host::run_win32_suite;

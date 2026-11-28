@@ -1,9 +1,10 @@
 use chrono::{TimeZone, Utc};
 use guap_export::{
-    CustodyLeaf, CustodyManifest, ExportFormat, ExportOptions, build_custody_manifest, compute_merkle_root_sha256,
-    compute_merkle_root_sha512, compute_metadata_merkle_root_sha256, encode_hex_lower, export_table,
-    hash_file_streaming, neutralize_spreadsheet_cell, sha256_hex, sha512_hex, verify_custody_manifest,
-    write_custody_manifest_json, write_table_export,
+    CustodyLeaf, CustodyManifest, CustodyVerifyMode, ExportFormat, ExportOptions, build_custody_manifest,
+    compute_merkle_root_sha256, compute_merkle_root_sha512, compute_metadata_merkle_root_sha256, custody_sidecar_path,
+    encode_hex_lower, escape_markdown_title, export_table, hash_file_streaming, neutralize_spreadsheet_cell,
+    sha256_hex, sha512_hex, try_build_custody_manifest, verify_custody_manifest, verify_custody_manifest_strict,
+    verify_custody_manifest_with_mode, write_custody_manifest_json, write_table_export,
 };
 use guap_table::{CellValue, ColumnDef, ColumnType, Row, TableData, TableSchema};
 use sha2::{Digest, Sha256, Sha512};
@@ -149,14 +150,29 @@ fn html_horizontal_and_vertical_csp_and_xss_escaping() {
 }
 
 #[test]
-fn markdown_escapes_pipes_and_newlines() {
+fn markdown_escapes_pipes_newlines_and_titles() {
     let table = sample_table();
     let md =
         String::from_utf8(export_table(&table, ExportFormat::Markdown, &ExportOptions::default()).unwrap()).unwrap();
+    assert!(md.starts_with("# Export &lt;Test&gt; &amp; \"Verify\"\n\n"));
     assert!(md.contains("| ---: | :--- | ---: | :--- |"));
     assert!(md.contains("'+cmd|a|b") || md.contains("+cmd\\|a\\|b\t<br><script>"));
     assert!(md.contains("\\|"));
     assert!(md.contains("<br>"));
+
+    // Title override with newline + HTML + heading injection stays safely on one escaped line
+    let opts = ExportOptions {
+        title_override: Some("Audit\r\n## Injected\n<script>alert(1)</script> [link]`code`".to_string()),
+        ..ExportOptions::default()
+    };
+    let injected_md = String::from_utf8(export_table(&table, ExportFormat::Markdown, &opts).unwrap()).unwrap();
+    let first_line = injected_md.lines().next().unwrap();
+    assert_eq!(
+        first_line,
+        "# Audit \\#\\# Injected &lt;script&gt;alert(1)&lt;/script&gt; \\[link\\]\\`code\\`"
+    );
+    assert!(!injected_md.contains("\n## Injected"));
+    assert_eq!(escape_markdown_title("  \r\n\x07  "), "");
 }
 
 fn rfc6962_leaf_sha256(data: &[u8]) -> Vec<u8> {
@@ -226,7 +242,15 @@ fn merkle_sha256_and_sha512_vectors_and_write_export() {
     let manifest = write_table_export(&table, &out_path, ExportFormat::Csv, &ExportOptions::default()).unwrap();
 
     let written_bytes = std::fs::read(&out_path).unwrap();
+    let sidecar_path = custody_sidecar_path(&out_path);
+    assert!(
+        sidecar_path.is_file(),
+        "write_table_export must emit .custody.json sidecar"
+    );
     assert_eq!(manifest.artifact_count, 1);
+    assert_eq!(manifest.custody_version, Some(2));
+    assert_eq!(manifest.leaves[0].path, "report.csv");
+    assert!(!manifest.leaves[0].path.contains('/') && !manifest.leaves[0].path.contains('\\'));
     assert_eq!(manifest.total_bytes, written_bytes.len() as u64);
     assert_eq!(manifest.leaves[0].sha256, sha256_hex(&written_bytes));
     assert_eq!(manifest.leaves[0].sha512, sha512_hex(&written_bytes));
@@ -243,6 +267,12 @@ fn merkle_sha256_and_sha512_vectors_and_write_export() {
         Some(compute_metadata_merkle_root_sha256(&manifest.leaves))
     );
     verify_custody_manifest(&manifest).unwrap();
+    verify_custody_manifest_strict(&manifest).unwrap();
+
+    // Sidecar on disk deserializes to the exact same verified manifest
+    let sidecar_manifest: CustodyManifest = serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar_manifest, manifest);
+    verify_custody_manifest_strict(&sidecar_manifest).unwrap();
 
     write_custody_manifest_json(&manifest, &manifest_path).unwrap();
     let manifest_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
@@ -309,18 +339,57 @@ fn verify_custody_manifest_accepts_valid_and_detects_metadata_tampering() {
         },
     ];
     let manifest = build_custody_manifest("guap-test", "0.1.0", leaves);
+    assert_eq!(manifest.custody_version, Some(2));
     assert!(manifest.metadata_merkle_root_sha256.is_some());
     verify_custody_manifest(&manifest).unwrap();
+    verify_custody_manifest_strict(&manifest).unwrap();
 
-    // Legacy manifests without metadata_merkle_root_sha256 deserialize and verify cleanly
-    let mut legacy_json = serde_json::to_value(&manifest).unwrap();
-    legacy_json
+    // Stripping metadata_merkle_root_sha256 on a v2 manifest MUST fail even in compat mode
+    let mut stripped_v2_json = serde_json::to_value(&manifest).unwrap();
+    stripped_v2_json
         .as_object_mut()
         .unwrap()
         .remove("metadata_merkle_root_sha256");
+    let stripped_v2: CustodyManifest = serde_json::from_value(stripped_v2_json).unwrap();
+    assert!(stripped_v2.metadata_merkle_root_sha256.is_none());
+    let strip_err = verify_custody_manifest(&stripped_v2).unwrap_err();
+    assert!(strip_err.to_string().contains("stripped"));
+    assert!(verify_custody_manifest_strict(&stripped_v2).is_err());
+
+    // Genuine legacy v1 manifests (neither custody_version nor metadata_merkle_root_sha256)
+    // still verify in default CompatV1 mode, but are rejected in StrictV2 mode.
+    let mut legacy_json = serde_json::to_value(&manifest).unwrap();
+    let legacy_obj = legacy_json.as_object_mut().unwrap();
+    legacy_obj.remove("metadata_merkle_root_sha256");
+    legacy_obj.remove("custody_version");
     let legacy: CustodyManifest = serde_json::from_value(legacy_json).unwrap();
     assert!(legacy.metadata_merkle_root_sha256.is_none());
+    assert!(legacy.custody_version.is_none());
     verify_custody_manifest(&legacy).unwrap();
+    verify_custody_manifest_with_mode(&legacy, CustodyVerifyMode::CompatV1).unwrap();
+    assert!(verify_custody_manifest_strict(&legacy).is_err());
+
+    // Checked total_bytes overflow guard in try_build_custody_manifest & build_custody_manifest
+    let overflow_leaves = vec![
+        CustodyLeaf {
+            index: 0,
+            path: "a.bin".to_string(),
+            size_bytes: u64::MAX,
+            sha256: sha256_hex(b"a"),
+            sha512: sha512_hex(b"a"),
+        },
+        CustodyLeaf {
+            index: 1,
+            path: "b.bin".to_string(),
+            size_bytes: 1,
+            sha256: sha256_hex(b"b"),
+            sha512: sha512_hex(b"b"),
+        },
+    ];
+    assert!(try_build_custody_manifest("guap-test", "0.1.0", overflow_leaves.clone()).is_err());
+    let saturated = build_custody_manifest("guap-test", "0.1.0", overflow_leaves);
+    assert_eq!(saturated.total_bytes, u64::MAX);
+    assert!(verify_custody_manifest(&saturated).is_err());
 
     // 1. Tampered artifact_count
     let mut m = manifest.clone();

@@ -6,6 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+publish = false
 description = "Typed table schemas, streaming filter/sort/regex, GuapQuery parser, and TableTextCompare diff engine for GUAP suites"
 
 [dependencies]

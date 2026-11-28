@@ -8,7 +8,7 @@ pub mod markdown;
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use guap_table::TableData;
 use sha2::{Digest, Sha256, Sha512};
@@ -16,12 +16,13 @@ use thiserror::Error;
 
 pub use csv_tsv::neutralize_spreadsheet_cell;
 pub use custody::{
-    CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    compute_metadata_merkle_root_sha256, encode_hex_lower, hash_file_streaming, sha256_hex, sha512_hex,
-    verify_custody_manifest, write_custody_manifest_json,
+    CustodyLeaf, CustodyManifest, CustodyVerifyMode, build_custody_manifest, compute_merkle_root_sha256,
+    compute_merkle_root_sha512, compute_metadata_merkle_root_sha256, encode_hex_lower, hash_file_streaming, sha256_hex,
+    sha512_hex, try_build_custody_manifest, verify_custody_manifest, verify_custody_manifest_strict,
+    verify_custody_manifest_with_mode, write_custody_manifest_json,
 };
 pub use html::escape_html;
-pub use markdown::escape_markdown_cell;
+pub use markdown::{escape_markdown_cell, escape_markdown_title};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExportFormat {
@@ -131,6 +132,15 @@ pub fn export_table(data: &TableData, format: ExportFormat, opts: &ExportOptions
     }
 }
 
+/// Computes the canonical custody sidecar path (`<artifact_path>.custody.json`).
+pub fn custody_sidecar_path(artifact_path: &Path) -> PathBuf {
+    let mut os = artifact_path.as_os_str().to_os_string();
+    os.push(".custody.json");
+    PathBuf::from(os)
+}
+
+/// Writes an exported table to `path` and emits a sibling `<path>.custody.json` sidecar
+/// using only the sanitized artifact basename (never embedding raw host directory paths).
 pub fn write_table_export(
     data: &TableData,
     path: &Path,
@@ -147,17 +157,21 @@ pub fn write_table_export(
 
     let sha256 = encode_hex_lower(&Sha256::digest(&bytes));
     let sha512 = encode_hex_lower(&Sha512::digest(&bytes));
+    let rel_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("export.{}", format.extension()));
     let leaf = CustodyLeaf {
         index: 0,
-        path: path.display().to_string(),
+        path: rel_name,
         size_bytes: bytes.len() as u64,
         sha256,
         sha512,
     };
 
-    Ok(build_custody_manifest(
-        &data.schema.tool_id,
-        &opts.tool_version,
-        vec![leaf],
-    ))
+    let manifest = try_build_custody_manifest(&data.schema.tool_id, &opts.tool_version, vec![leaf])?;
+    let sidecar = custody_sidecar_path(path);
+    write_custody_manifest_json(&manifest, &sidecar)?;
+    Ok(manifest)
 }

@@ -6,6 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+publish = false
 description = "Forensic export formats (CSV, TSV, JSON, JSONL, air-gapped HTML, Markdown) and SHA-256/SHA-512 Merkle chain-of-custody for GUAP suites"
 
 [dependencies]

@@ -23,6 +23,8 @@ pub struct CustodyManifest {
     pub generated_at: DateTime<Utc>,
     pub tool_id: String,
     pub tool_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_version: Option<u32>,
     pub artifact_count: usize,
     pub total_bytes: u64,
     pub merkle_root_sha256: String,
@@ -30,6 +32,19 @@ pub struct CustodyManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_merkle_root_sha256: Option<String>,
     pub leaves: Vec<CustodyLeaf>,
+}
+
+/// Verification policy for [`CustodyManifest`] integrity checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CustodyVerifyMode {
+    /// Accepts genuine legacy v1 manifests (`custody_version` absent or `<= 1`) that
+    /// predate `metadata_merkle_root_sha256`, while rejecting any v2+ manifest where
+    /// `metadata_merkle_root_sha256` was stripped.
+    #[default]
+    CompatV1,
+    /// Strictly requires `metadata_merkle_root_sha256` to be present and valid,
+    /// defeating metadata-stripping downgrade attacks on all manifests.
+    StrictV2,
 }
 
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -143,6 +158,39 @@ pub fn compute_metadata_merkle_root_sha256(leaves: &[CustodyLeaf]) -> String {
     compute_merkle_root_sha256(&encoded)
 }
 
+/// Builds a v2 [`CustodyManifest`] with overflow-checked `total_bytes` summation
+/// and RFC 6962 dual SHA-256/SHA-512 + leaf-metadata Merkle roots.
+pub fn try_build_custody_manifest(
+    tool_id: impl Into<String>,
+    tool_version: impl Into<String>,
+    leaves: Vec<CustodyLeaf>,
+) -> Result<CustodyManifest, ExportError> {
+    let mut total_bytes: u64 = 0;
+    let mut sha256_leaves = Vec::with_capacity(leaves.len());
+    let mut sha512_leaves = Vec::with_capacity(leaves.len());
+    for leaf in &leaves {
+        total_bytes = total_bytes.checked_add(leaf.size_bytes).ok_or_else(|| {
+            ExportError::CustodyVerification("total_bytes overflow while summing leaf sizes".to_string())
+        })?;
+        sha256_leaves.push(leaf.sha256.clone());
+        sha512_leaves.push(leaf.sha512.clone());
+    }
+    let metadata_merkle_root_sha256 = Some(compute_metadata_merkle_root_sha256(&leaves));
+
+    Ok(CustodyManifest {
+        generated_at: Utc::now(),
+        tool_id: tool_id.into(),
+        tool_version: tool_version.into(),
+        custody_version: Some(2),
+        artifact_count: leaves.len(),
+        total_bytes,
+        merkle_root_sha256: compute_merkle_root_sha256(&sha256_leaves),
+        merkle_root_sha512: compute_merkle_root_sha512(&sha512_leaves),
+        metadata_merkle_root_sha256,
+        leaves,
+    })
+}
+
 pub fn build_custody_manifest(
     tool_id: impl Into<String>,
     tool_version: impl Into<String>,
@@ -150,13 +198,17 @@ pub fn build_custody_manifest(
 ) -> CustodyManifest {
     let sha256_leaves: Vec<String> = leaves.iter().map(|l| l.sha256.clone()).collect();
     let sha512_leaves: Vec<String> = leaves.iter().map(|l| l.sha512.clone()).collect();
-    let total_bytes = leaves.iter().map(|l| l.size_bytes).sum();
+    let total_bytes = leaves
+        .iter()
+        .try_fold(0u64, |acc, l| acc.checked_add(l.size_bytes))
+        .unwrap_or(u64::MAX);
     let metadata_merkle_root_sha256 = Some(compute_metadata_merkle_root_sha256(&leaves));
 
     CustodyManifest {
         generated_at: Utc::now(),
         tool_id: tool_id.into(),
         tool_version: tool_version.into(),
+        custody_version: Some(2),
         artifact_count: leaves.len(),
         total_bytes,
         merkle_root_sha256: compute_merkle_root_sha256(&sha256_leaves),
@@ -171,8 +223,24 @@ pub fn build_custody_manifest(
 /// - `total_bytes == sum(leaf.size_bytes)` (checked against overflow)
 /// - sequential `leaf.index == i`
 /// - `merkle_root_sha256` and `merkle_root_sha512` match recomputed RFC 6962 roots
-/// - `metadata_merkle_root_sha256` (when present) matches recomputed leaf-metadata root
+/// - `metadata_merkle_root_sha256` matches recomputed leaf-metadata root (fails if stripped
+///   on any manifest claiming `custody_version >= 2`; legacy v1 manifests without
+///   `custody_version` remain accepted unless verified with [`verify_custody_manifest_strict`])
 pub fn verify_custody_manifest(manifest: &CustodyManifest) -> Result<(), ExportError> {
+    verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::CompatV1)
+}
+
+/// Strictly verify a [`CustodyManifest`], requiring `metadata_merkle_root_sha256` to be present
+/// and valid regardless of `custody_version`.
+pub fn verify_custody_manifest_strict(manifest: &CustodyManifest) -> Result<(), ExportError> {
+    verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::StrictV2)
+}
+
+/// Cryptographically verify a [`CustodyManifest`] under the specified [`CustodyVerifyMode`].
+pub fn verify_custody_manifest_with_mode(
+    manifest: &CustodyManifest,
+    mode: CustodyVerifyMode,
+) -> Result<(), ExportError> {
     if manifest.artifact_count != manifest.leaves.len() {
         return Err(ExportError::CustodyVerification(format!(
             "artifact_count mismatch: declared {}, found {} leaves",
@@ -221,12 +289,26 @@ pub fn verify_custody_manifest(manifest: &CustodyManifest) -> Result<(), ExportE
         )));
     }
 
-    if let Some(ref declared_meta_root) = manifest.metadata_merkle_root_sha256 {
-        let expected_meta_root = compute_metadata_merkle_root_sha256(&manifest.leaves);
-        if declared_meta_root != &expected_meta_root {
-            return Err(ExportError::CustodyVerification(format!(
-                "metadata_merkle_root_sha256 mismatch: declared {declared_meta_root}, computed {expected_meta_root}"
-            )));
+    match manifest.metadata_merkle_root_sha256 {
+        Some(ref declared_meta_root) => {
+            let expected_meta_root = compute_metadata_merkle_root_sha256(&manifest.leaves);
+            if declared_meta_root != &expected_meta_root {
+                return Err(ExportError::CustodyVerification(format!(
+                    "metadata_merkle_root_sha256 mismatch: declared {declared_meta_root}, computed {expected_meta_root}"
+                )));
+            }
+        }
+        None => {
+            if mode == CustodyVerifyMode::StrictV2 {
+                return Err(ExportError::CustodyVerification(
+                    "missing metadata_merkle_root_sha256 (required in strict v2 custody verification mode)".to_string(),
+                ));
+            }
+            if manifest.custody_version.is_some_and(|v| v >= 2) {
+                return Err(ExportError::CustodyVerification(
+                    "metadata_merkle_root_sha256 stripped on v2 custody manifest".to_string(),
+                ));
+            }
         }
     }
 

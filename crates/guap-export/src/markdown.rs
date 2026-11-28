@@ -24,12 +24,69 @@ pub fn escape_markdown_cell(raw: &str) -> String {
     out
 }
 
+/// Sanitizes a Markdown ATX heading title so embedded newlines, control characters,
+/// raw HTML tags, or Markdown syntax markers cannot break heading framing or inject markup.
+pub fn escape_markdown_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut last_was_space = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !out.is_empty() && !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            '\n' | '\t' => {
+                if !out.is_empty() && !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            c if c.is_control() => {}
+            '&' => {
+                out.push_str("&amp;");
+                last_was_space = false;
+            }
+            '<' => {
+                out.push_str("&lt;");
+                last_was_space = false;
+            }
+            '>' => {
+                out.push_str("&gt;");
+                last_was_space = false;
+            }
+            '\\' | '#' | '[' | ']' | '`' | '|' => {
+                out.push('\\');
+                out.push(ch);
+                last_was_space = false;
+            }
+            ' ' => {
+                if !out.is_empty() && !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            other => {
+                out.push(other);
+                last_was_space = false;
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
 pub fn render_markdown(data: &TableData, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
     let mut out = String::new();
     let title = opts.title_override.as_deref().unwrap_or(&data.schema.title);
+    let escaped_title = escape_markdown_title(title);
 
-    if !title.is_empty() {
-        let _ = writeln!(out, "# {title}\n");
+    if !escaped_title.is_empty() {
+        let _ = writeln!(out, "# {escaped_title}\n");
     }
 
     if data.schema.columns.is_empty() {

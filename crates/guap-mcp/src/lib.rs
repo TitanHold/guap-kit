@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
+pub mod rollback;
+
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use guap_table::{FilterExpr, GuapQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema};
+pub use rollback::{RollbackSnapshot, RollbackStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ActionRiskLevel {
@@ -30,6 +34,30 @@ pub enum PolicyMode {
     ReadOnlyOnly,
     DryRunOnly,
     AllowMutating,
+}
+
+impl PolicyMode {
+    /// Constructs a [`PolicyMode`] from standard CLI flags (`--allow-mutating`, `--dry-run-only`).
+    ///
+    /// `dry_run_only` takes precedence over `allow_mutating` (fail-safer) so preview-only
+    /// invocations can never perform live mutations even if both flags are supplied.
+    pub const fn from_flags(allow_mutating: bool, dry_run_only: bool) -> Self {
+        if dry_run_only {
+            Self::DryRunOnly
+        } else if allow_mutating {
+            Self::AllowMutating
+        } else {
+            Self::ReadOnlyOnly
+        }
+    }
+
+    pub const fn allows_dry_run_preview(self) -> bool {
+        matches!(self, Self::DryRunOnly | Self::AllowMutating)
+    }
+
+    pub const fn allows_live_mutation(self) -> bool {
+        matches!(self, Self::AllowMutating)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -175,12 +203,48 @@ impl McpServerRegistry {
         self.policy = policy;
     }
 
+    /// Registers a [`TableProvider`], refusing to shadow an existing action or duplicate table name.
+    ///
+    /// Use [`Self::try_register_table`] when the caller wants an explicit `Result` on collision.
     pub fn register_table(&mut self, provider: Arc<dyn TableProvider>) {
-        self.tables.insert(provider.tool_id().to_string(), provider);
+        if let Err(err) = self.try_register_table(provider) {
+            tracing::warn!(error = %err, "ignoring duplicate/shadowing table registration");
+        }
     }
 
+    /// Fallibly registers a [`TableProvider`], returning an error if `provider.tool_id()`
+    /// already exists in either the table or action registry.
+    pub fn try_register_table(&mut self, provider: Arc<dyn TableProvider>) -> Result<(), McpToolError> {
+        let name = provider.tool_id();
+        if self.tables.contains_key(name) || self.actions.contains_key(name) {
+            return Err(McpToolError::InvalidParams(format!(
+                "duplicate tool registration: '{name}' is already registered"
+            )));
+        }
+        self.tables.insert(name.to_string(), provider);
+        Ok(())
+    }
+
+    /// Registers an [`ActionCommand`], refusing to shadow an existing table or duplicate action name.
+    ///
+    /// Use [`Self::try_register_action`] when the caller wants an explicit `Result` on collision.
     pub fn register_action(&mut self, action: Arc<dyn ActionCommand>) {
-        self.actions.insert(action.command_id().to_string(), action);
+        if let Err(err) = self.try_register_action(action) {
+            tracing::warn!(error = %err, "ignoring duplicate/shadowing action registration");
+        }
+    }
+
+    /// Fallibly registers an [`ActionCommand`], returning an error if `action.command_id()`
+    /// already exists in either the action or table registry.
+    pub fn try_register_action(&mut self, action: Arc<dyn ActionCommand>) -> Result<(), McpToolError> {
+        let name = action.command_id();
+        if self.actions.contains_key(name) || self.tables.contains_key(name) {
+            return Err(McpToolError::InvalidParams(format!(
+                "duplicate tool registration: '{name}' is already registered"
+            )));
+        }
+        self.actions.insert(name.to_string(), action);
+        Ok(())
     }
 
     pub fn list_tools(&self) -> Value {
@@ -300,7 +364,7 @@ impl McpServerRegistry {
         }
 
         if let Some(action) = self.actions.get(name) {
-            let dry_run = normalized_args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let dry_run = parse_optional_bool(&normalized_args, "dry_run")?;
             if action.risk_level().is_mutating() {
                 self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
             }
@@ -334,10 +398,7 @@ impl McpServerRegistry {
                 if dry_run {
                     return Ok(());
                 }
-                let confirmed = args
-                    .get("confirm_destructive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let confirmed = parse_optional_bool(args, "confirm_destructive")?;
                 if confirmed {
                     Ok(())
                 } else {
@@ -357,6 +418,7 @@ impl McpServerRegistry {
             ));
         };
 
+        let has_id = obj.contains_key("id");
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
         if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(jsonrpc_error_response(
@@ -372,7 +434,8 @@ impl McpServerRegistry {
             ));
         };
 
-        if method.starts_with("notifications/") {
+        // Per JSON-RPC 2.0 Section 4.1, a Notification is any request object without an "id" member.
+        if !has_id {
             return None;
         }
 
@@ -445,6 +508,14 @@ impl McpServerRegistry {
     }
 
     pub fn handle_line(&self, line: &str) -> Option<Value> {
+        if line.len() > MAX_JSONRPC_LINE_BYTES {
+            return Some(jsonrpc_error_response(
+                Value::Null,
+                JsonRpcError::invalid_request(format!(
+                    "JSON-RPC request line exceeds maximum allowed length of {MAX_JSONRPC_LINE_BYTES} bytes"
+                )),
+            ));
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
@@ -458,13 +529,37 @@ impl McpServerRegistry {
         }
     }
 
-    pub fn serve_reader_writer<R: BufRead, W: Write>(&self, reader: R, mut writer: W) -> anyhow::Result<()> {
-        for line_res in reader.lines() {
-            let line = line_res?;
-            if let Some(resp) = self.handle_line(&line) {
-                let encoded = serde_json::to_string(&resp)?;
-                writeln!(writer, "{encoded}")?;
-                writer.flush()?;
+    pub fn serve_reader_writer<R: BufRead, W: Write>(&self, reader: R, writer: W) -> anyhow::Result<()> {
+        self.serve_reader_writer_with_limit(reader, writer, MAX_JSONRPC_LINE_BYTES)
+    }
+
+    pub fn serve_reader_writer_with_limit<R: BufRead, W: Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        max_line_bytes: usize,
+    ) -> anyhow::Result<()> {
+        loop {
+            match read_bounded_line(&mut reader, max_line_bytes)? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    let resp = jsonrpc_error_response(
+                        Value::Null,
+                        JsonRpcError::invalid_request(format!(
+                            "JSON-RPC request line exceeds maximum allowed length of {max_line_bytes} bytes"
+                        )),
+                    );
+                    let encoded = serde_json::to_string(&resp)?;
+                    writeln!(writer, "{encoded}")?;
+                    writer.flush()?;
+                }
+                BoundedLine::Line(line) => {
+                    if let Some(resp) = self.handle_line(&line) {
+                        let encoded = serde_json::to_string(&resp)?;
+                        writeln!(writer, "{encoded}")?;
+                        writer.flush()?;
+                    }
+                }
             }
         }
         Ok(())
@@ -480,6 +575,82 @@ impl McpServerRegistry {
         let stdin = io::stdin();
         let stdout = io::stdout();
         self.serve_reader_writer(stdin.lock(), stdout.lock())
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    let mut saw_any = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if !exceeded {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Line(line));
+        }
+
+        let take_len = available.len();
+        if !exceeded {
+            if buf.len().saturating_add(take_len) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(take_len);
+    }
+
+    if !saw_any {
+        return Ok(BoundedLine::Eof);
+    }
+    if exceeded {
+        return Ok(BoundedLine::TooLong);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let line = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(line))
+}
+
+fn parse_optional_bool(args: &Value, field: &str) -> Result<bool, JsonRpcError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(JsonRpcError::invalid_params(format!("'{field}' must be a boolean"))),
     }
 }
 
