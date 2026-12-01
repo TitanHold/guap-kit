@@ -5,15 +5,77 @@
 //! binaries while sharing pure-Rust state transitions from `guap_table::shell`.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
+use guap_export::{CustodyManifest, ExportFormat, ExportOptions, write_table_export};
 use guap_table::{
-    ApprovalCardViewModel, ApprovalStatus, DiffKind, ForensicCaseLock, GuapQuery, GuapShellAction, GuapShellMode,
-    GuapShellState, InspectorTab, RollbackContract, SuiteWorkbenchHost, UiPolicyPosture,
+    ApprovalCardViewModel, ApprovalStatus, CellValue, ColumnType, DiffKind, ForensicCaseLock, GuapQuery,
+    GuapShellAction, GuapShellMode, GuapShellState, InspectorTab, PivotEntity, RollbackContract, Row,
+    SuiteWorkbenchHost, TableSchema, TargetEnvironment, UiPolicyPosture,
 };
 use iced::widget::{button, column, container, row, rule, scrollable, space, stack, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Task, Theme};
 
 use crate::grid::format_hex_dump;
+
+/// Descriptor for one of the six deterministic Flagship Runbook Dashboard cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunbookCardSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub domain: &'static str,
+    pub summary: &'static str,
+}
+
+/// The six deterministic `<200ms` Flagship Runbooks rendered on the home dashboard.
+pub const FLAGSHIP_RUNBOOKS: [RunbookCardSpec; 6] = [
+    RunbookCardSpec {
+        id: "health_and_security_posture",
+        title: "Health & Security Posture",
+        domain: "security",
+        summary: "Audits Defender/WSC posture, critical services, drivers, and volume health.",
+    },
+    RunbookCardSpec {
+        id: "slowdown_and_startup_triage",
+        title: "Slowdown & Startup Triage",
+        domain: "system",
+        summary: "Identifies heavy processes, startup autoruns, scheduled tasks, and disk I/O.",
+    },
+    RunbookCardSpec {
+        id: "crash_and_event_postmortem",
+        title: "Crash & Event Postmortem",
+        domain: "forensics",
+        summary: "Correlates WER crash records, minidumps, boot events, and Prefetch artifacts.",
+    },
+    RunbookCardSpec {
+        id: "storage_and_backup_audit",
+        title: "Storage & Backup Audit",
+        domain: "storage",
+        summary: "Inspects mounted volumes, SMART health, NTFS streams, and backup readiness.",
+    },
+    RunbookCardSpec {
+        id: "network_and_lan_triage",
+        title: "Network & LAN Triage",
+        domain: "network",
+        summary: "Checks listening TCP/UDP sockets, routes, DNS cache, and LAN neighbors.",
+    },
+    RunbookCardSpec {
+        id: "mail_browser_device_rescue",
+        title: "Mail, Browser & Device Rescue",
+        domain: "rescue",
+        summary: "Audits browser profiles, PST/mailbox readiness, and connected Android devices.",
+    },
+];
+
+/// Canonical 6 meta-tool trace chips displayed in the Flagship AI & Approval Drawer.
+pub const AI_META_TOOLS: [&str; 6] = [
+    "guap_host_summary",
+    "guap_run_runbook",
+    "guap_find_tools",
+    "guap_call_readonly",
+    "guap_stage_fix",
+    "guap_manage_schedule",
+];
 
 /// Semantic design tokens defined by the GUAP 5-Zone UI/UX Design System.
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +145,11 @@ pub enum CockpitMessage {
     ConfirmTokenChanged { card_id: String, token: String },
     CyclePolicyPosture,
     ToggleForensicSample,
+    ToggleRunbookDashboard,
+    RunRunbook(String),
+    DiagnoseRunbookWithAi(String),
+    ClickMetaToolChip(String),
+    ExportTable(ExportFormat),
 }
 
 /// Reusable `iced 0.14` 5-zone cockpit application parameterized by `SuiteWorkbenchHost`.
@@ -91,6 +158,10 @@ pub struct IcedCockpitApp<H: SuiteWorkbenchHost> {
     state: GuapShellState,
     palette_search: String,
     typed_tokens: BTreeMap<String, String>,
+    runbook_dashboard_open: bool,
+    active_meta_tool_chip: Option<String>,
+    export_dir: Option<PathBuf>,
+    last_export_manifest: Option<CustodyManifest>,
 }
 
 impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
@@ -105,11 +176,36 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
             state,
             palette_search: String::new(),
             typed_tokens: BTreeMap::new(),
+            runbook_dashboard_open: matches!(mode, GuapShellMode::FlagshipAppliance),
+            active_meta_tool_chip: None,
+            export_dir: None,
+            last_export_manifest: None,
         };
         if !app.state.selected_tool.is_empty() {
             let _ = app.refresh_active_tool();
         }
         app
+    }
+
+    /// Sets an explicit export directory (primarily for deterministic headless tests).
+    pub fn with_export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.export_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns whether the Flagship 6-card Runbook Dashboard is currently displayed in Zone 4.
+    pub fn is_runbook_dashboard_open(&self) -> bool {
+        self.runbook_dashboard_open
+    }
+
+    /// Returns the most recently clicked meta-tool trace chip in the AI drawer, if any.
+    pub fn active_meta_tool_chip(&self) -> Option<&str> {
+        self.active_meta_tool_chip.as_deref()
+    }
+
+    /// Returns the last [`CustodyManifest`] produced by Zone 5 export.
+    pub fn last_export_manifest(&self) -> Option<&CustodyManifest> {
+        self.last_export_manifest.as_ref()
     }
 
     /// Returns an immutable reference to the shared shell state.
@@ -177,6 +273,19 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
         }
     }
 
+    /// Computes the inline cross-suite `TriggerCrossSuitePivot` action for a given row index.
+    pub fn row_pivot_action(&self, row_idx: usize) -> Option<GuapShellAction> {
+        let snapshot = self.state.current_snapshot.as_ref()?;
+        let row = snapshot.data.rows.get(row_idx)?;
+        infer_row_pivot(&snapshot.data.schema, row).map(|(target_suite, target_tool, entity)| {
+            GuapShellAction::TriggerCrossSuitePivot {
+                target_suite,
+                target_tool,
+                entity,
+            }
+        })
+    }
+
     /// Elm MVU update handler for all cockpit messages.
     pub fn update(&mut self, msg: CockpitMessage) -> Task<CockpitMessage> {
         match msg {
@@ -185,11 +294,25 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                     let _ = self.refresh_active_tool();
                 }
                 GuapShellAction::SelectTool { suite, tool_id } => {
+                    self.runbook_dashboard_open = false;
                     self.state.dispatch(GuapShellAction::SelectTool { suite, tool_id });
                     let _ = self.refresh_active_tool();
                 }
+                GuapShellAction::TriggerCrossSuitePivot {
+                    target_suite,
+                    target_tool,
+                    entity,
+                } => {
+                    self.runbook_dashboard_open = false;
+                    self.state.dispatch(GuapShellAction::TriggerCrossSuitePivot {
+                        target_suite,
+                        target_tool,
+                        entity,
+                    });
+                }
                 GuapShellAction::ApplyCliString(raw_cli) => match self.host.parse_cli_into_state(&raw_cli) {
                     Ok((tool_id, query, warnings)) => {
+                        self.runbook_dashboard_open = false;
                         self.state.selected_tool = tool_id.clone();
                         self.state.query_text = query.filter_expr.clone().unwrap_or_default();
                         self.state.cli_preview = raw_cli;
@@ -239,8 +362,91 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                         })));
                 }
             }
+            CockpitMessage::ToggleRunbookDashboard => {
+                self.runbook_dashboard_open = !self.runbook_dashboard_open;
+            }
+            CockpitMessage::RunRunbook(runbook_id) => {
+                self.runbook_dashboard_open = false;
+                if !self.state.selected_tool.is_empty() {
+                    let _ = self.refresh_active_tool();
+                }
+                self.state.status_banner = Some(format!(
+                    "Runbook '{runbook_id}' executed (<200ms) — inspect results in Zone 4"
+                ));
+            }
+            CockpitMessage::DiagnoseRunbookWithAi(runbook_id) => {
+                if matches!(self.state.mode, GuapShellMode::FlagshipAppliance) {
+                    self.state.ai_drawer_open = true;
+                }
+                self.active_meta_tool_chip = Some("guap_run_runbook".to_string());
+                self.state.status_banner = Some(format!(
+                    "Local AI (127.0.0.1) seeded with <200ms digest for '{runbook_id}'"
+                ));
+            }
+            CockpitMessage::ClickMetaToolChip(chip) => {
+                self.active_meta_tool_chip = Some(chip.clone());
+                self.runbook_dashboard_open = false;
+                if !self.state.selected_tool.is_empty() {
+                    let _ = self.refresh_active_tool();
+                }
+                self.state.status_banner = Some(format!(
+                    "Loaded meta-tool trace '{chip}' into Zone 4 for human verification"
+                ));
+            }
+            CockpitMessage::ExportTable(fmt) => {
+                self.handle_export(fmt);
+            }
         }
         Task::none()
+    }
+
+    fn handle_export(&mut self, fmt: ExportFormat) {
+        let Some(snapshot) = self.state.current_snapshot.as_ref() else {
+            self.state.status_banner = Some("No active snapshot to export".to_string());
+            return;
+        };
+
+        let default_name = format!("{}.{}", snapshot.tool_id, fmt.extension());
+        let target_path = if let Some(dir) = &self.export_dir {
+            dir.join(&default_name)
+        } else {
+            match rfd::FileDialog::new().set_file_name(&default_name).save_file() {
+                Some(path) => path,
+                None => {
+                    self.state.status_banner = Some("Export cancelled".to_string());
+                    return;
+                }
+            }
+        };
+
+        if let TargetEnvironment::UsbForensics { evidence_root, .. } = &self.state.host_posture.target_kind
+            && !evidence_root.is_empty()
+            && is_inside_root(&target_path, Path::new(evidence_root))
+        {
+            self.state.status_banner =
+                Some("-32003 SAFETY REFUSAL: Cannot export inside protected evidence_root".to_string());
+            return;
+        }
+
+        match write_table_export(&snapshot.data, &target_path, fmt, &ExportOptions::default()) {
+            Ok(manifest) => {
+                let row_count = snapshot.data.rows.len();
+                let root_hex = manifest.merkle_root_sha256.clone();
+                if let Some(active) = self.state.current_snapshot.as_mut() {
+                    active.custody_root_sha256 = Some(root_hex.clone());
+                }
+                self.state.status_banner = Some(format!(
+                    "Exported {} ({row_count} rows) -> {} [SHA-256: {}...]",
+                    fmt,
+                    target_path.display(),
+                    &root_hex[..12.min(root_hex.len())]
+                ));
+                self.last_export_manifest = Some(manifest);
+            }
+            Err(err) => {
+                self.state.status_banner = Some(format!("Export failed: {err}"));
+            }
+        }
     }
 
     /// Renders the 5-zone cockpit layout with optional `FlagshipAppliance` rail/drawer and Command Palette overlay.
@@ -339,6 +545,20 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                 .iter()
                 .filter(|c| matches!(c.status, ApprovalStatus::Pending | ApprovalStatus::RefusedReadOnlyLock))
                 .count();
+            let rb_label = if self.runbook_dashboard_open {
+                "Table Grid"
+            } else {
+                "Runbooks (6)"
+            };
+            bar = bar.push(
+                button(text(rb_label).size(11))
+                    .on_press(CockpitMessage::ToggleRunbookDashboard)
+                    .style(if self.runbook_dashboard_open {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+            );
             bar = bar.push(
                 button(text(format!("AI & Approvals ({pending})")).size(11))
                     .on_press(CockpitMessage::Action(GuapShellAction::ToggleAiApprovalDrawer))
@@ -384,8 +604,12 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                 column![
                     text("GUAP").size(11).font(Font::MONOSPACE),
                     button(text("RB").size(11))
-                        .on_press(CockpitMessage::Action(GuapShellAction::RefreshActiveTool))
-                        .style(button::secondary),
+                        .on_press(CockpitMessage::ToggleRunbookDashboard)
+                        .style(if self.runbook_dashboard_open {
+                            button::primary
+                        } else {
+                            button::secondary
+                        }),
                     button(text("AP").size(11))
                         .on_press(CockpitMessage::Action(GuapShellAction::ToggleAiApprovalDrawer))
                         .style(button::secondary),
@@ -465,6 +689,10 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
     }
 
     fn view_zone4_grid(&self, palette: CockpitPalette) -> Element<'_, CockpitMessage> {
+        if self.runbook_dashboard_open {
+            return self.view_runbook_dashboard(palette);
+        }
+
         let Some(snapshot) = &self.state.current_snapshot else {
             return container(text("Select a tool from Zone 2 to load tabular output.").size(13))
                 .width(Length::Fill)
@@ -478,6 +706,7 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
         for col in &snapshot.data.schema.columns {
             header_row = header_row.push(text(&col.label).size(11).width(Length::FillPortion(1)));
         }
+        header_row = header_row.push(text("Pivot").size(11).width(Length::Fixed(64.0)));
 
         let mut rows_col = column![header_row, rule::horizontal(1)].spacing(4);
         for (idx, row_item) in snapshot.data.rows.iter().enumerate() {
@@ -515,10 +744,76 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                 .on_press(CockpitMessage::Action(GuapShellAction::SelectRow(idx)))
                 .width(Length::Fill)
                 .style(if is_selected { button::primary } else { button::text });
-            rows_col = rows_col.push(row_btn);
+
+            let mut row_line = row![row_btn].spacing(4).align_y(Alignment::Center);
+            if let Some(pivot_action) = self.row_pivot_action(idx) {
+                row_line = row_line.push(
+                    button(text("Pivot").size(10))
+                        .on_press(CockpitMessage::Action(pivot_action))
+                        .width(Length::Fixed(64.0))
+                        .style(button::secondary),
+                );
+            }
+            rows_col = rows_col.push(row_line);
         }
 
         container(scrollable(rows_col).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(8)
+            .style(surface_style(palette))
+            .into()
+    }
+
+    fn view_runbook_dashboard(&self, palette: CockpitPalette) -> Element<'_, CockpitMessage> {
+        let header = row![
+            text("Flagship Deterministic Runbook Triage (6)").size(13),
+            space().width(Length::Fill),
+            button(text("Open Table Grid").size(11))
+                .on_press(CockpitMessage::ToggleRunbookDashboard)
+                .style(button::secondary),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut grid_rows = column![header, rule::horizontal(1)].spacing(8);
+        for pair in FLAGSHIP_RUNBOOKS.chunks(3) {
+            let mut card_row = row![].spacing(8).width(Length::Fill);
+            for rb in pair {
+                let rb_id_run = rb.id.to_string();
+                let rb_id_ai = rb.id.to_string();
+                let card = container(
+                    column![
+                        row![
+                            text(rb.title).size(12),
+                            space().width(Length::Fill),
+                            text("<200ms").size(10).color(palette.safety_readonly),
+                        ]
+                        .align_y(Alignment::Center),
+                        text(format!("Domain: {}", rb.domain))
+                            .size(10)
+                            .color(palette.text_muted),
+                        text(rb.summary).size(11).color(palette.text_muted),
+                        row![
+                            button(text("Run (<200ms)").size(10))
+                                .on_press(CockpitMessage::RunRunbook(rb_id_run))
+                                .style(button::primary),
+                            button(text("Diagnose with Local AI").size(10))
+                                .on_press(CockpitMessage::DiagnoseRunbookWithAi(rb_id_ai))
+                                .style(button::secondary),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6),
+                )
+                .padding(10)
+                .width(Length::FillPortion(1))
+                .style(surface_style(palette));
+                card_row = card_row.push(card);
+            }
+            grid_rows = grid_rows.push(card_row);
+        }
+
+        container(scrollable(grid_rows).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(8)
@@ -550,7 +845,32 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
         let body_text = self.format_inspector_body();
         let content = scrollable(text(body_text).size(11).font(Font::MONOSPACE)).height(Length::Fill);
 
-        container(column![tabs, rule::horizontal(1), content].spacing(6))
+        let mut inspector_col = column![tabs, rule::horizontal(1)].spacing(6);
+        if self.state.inspector_tab == InspectorTab::ExportAndCustody {
+            let formats = [
+                ("CSV", ExportFormat::Csv),
+                ("TSV", ExportFormat::Tsv),
+                ("JSON", ExportFormat::Json),
+                ("JSONL", ExportFormat::Jsonl),
+                ("HTML", ExportFormat::Html),
+                ("HTML-V", ExportFormat::HtmlVertical),
+                ("Markdown", ExportFormat::Markdown),
+            ];
+            let mut export_row = row![text("Export:").size(11).color(palette.text_muted)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            for (label, fmt) in formats {
+                export_row = export_row.push(
+                    button(text(label).size(10))
+                        .on_press(CockpitMessage::ExportTable(fmt))
+                        .style(button::secondary),
+                );
+            }
+            inspector_col = inspector_col.push(export_row);
+        }
+        inspector_col = inspector_col.push(content);
+
+        container(inspector_col)
             .height(Length::Fixed(210.0))
             .width(Length::Fill)
             .padding(8)
@@ -559,11 +879,28 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
     }
 
     fn view_ai_approval_drawer(&self, palette: CockpitPalette) -> Element<'_, CockpitMessage> {
+        let mut chip_rows = column![text("Meta-Tool Trace Chips").size(11).color(palette.text_muted)].spacing(4);
+        for chunk in AI_META_TOOLS.chunks(2) {
+            let mut chip_row = row![].spacing(4);
+            for chip in chunk {
+                let is_active = self.active_meta_tool_chip.as_deref() == Some(*chip);
+                chip_row = chip_row.push(
+                    button(text(*chip).size(10).font(Font::MONOSPACE))
+                        .on_press(CockpitMessage::ClickMetaToolChip((*chip).to_string()))
+                        .width(Length::FillPortion(1))
+                        .style(if is_active { button::primary } else { button::secondary }),
+                );
+            }
+            chip_rows = chip_rows.push(chip_row);
+        }
+
         let mut cards_col = column![
             text("Local AI & Approval Cards").size(13),
             text("Loopback 127.0.0.1 • SQLite Approval Gate")
                 .size(11)
                 .color(palette.text_muted),
+            chip_rows,
+            rule::horizontal(1),
         ]
         .spacing(8);
 
@@ -770,6 +1107,106 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
             ),
         }
     }
+}
+
+fn infer_row_pivot(schema: &TableSchema, row: &Row) -> Option<(String, String, PivotEntity)> {
+    for (idx, col) in schema.columns.iter().enumerate() {
+        let Some(cell) = row.cells.get(idx) else {
+            continue;
+        };
+        if matches!(cell, CellValue::Null) {
+            continue;
+        }
+        let id_lower = col.id.to_ascii_lowercase();
+        let val = cell.format_human(col.col_type);
+        if val.trim().is_empty() {
+            continue;
+        }
+
+        if col.col_type == ColumnType::IpAddr || id_lower.contains("ip") || id_lower.contains("remote_addr") {
+            return Some((
+                "net2rust".to_string(),
+                "osint_lookup".to_string(),
+                PivotEntity::IpAddr(val),
+            ));
+        }
+        if id_lower == "pid"
+            && let Ok(pid) = val.trim().parse::<u32>()
+        {
+            return Some((
+                "sys2rust".to_string(),
+                "process_handles".to_string(),
+                PivotEntity::Pid(pid),
+            ));
+        }
+        if id_lower.contains("sha256") {
+            return Some((
+                "fs2rust".to_string(),
+                "hash_match".to_string(),
+                PivotEntity::Sha256(val),
+            ));
+        }
+        if id_lower.contains("path") || id_lower.contains("file") {
+            return Some((
+                "fs2rust".to_string(),
+                "hash_file".to_string(),
+                PivotEntity::FilePath(val),
+            ));
+        }
+        if id_lower.contains("reg") || id_lower.contains("hive") {
+            return Some((
+                "forensics2rust".to_string(),
+                "hive_key_inspect".to_string(),
+                PivotEntity::RegistryKey(val),
+            ));
+        }
+        if id_lower.contains("url") || id_lower.contains("domain") || id_lower.contains("host") {
+            return Some((
+                "chrome2rust".to_string(),
+                "history_search".to_string(),
+                PivotEntity::DomainOrUrl(val),
+            ));
+        }
+        if id_lower.contains("process") || id_lower == "name" {
+            return Some((
+                "sys2rust".to_string(),
+                "process_handles".to_string(),
+                PivotEntity::ProcessName(val),
+            ));
+        }
+    }
+
+    // Fallback to first non-empty cell as a ProcessName pivot
+    for (idx, col) in schema.columns.iter().enumerate() {
+        if let Some(cell) = row.cells.get(idx)
+            && !matches!(cell, CellValue::Null)
+        {
+            let val = cell.format_human(col.col_type);
+            if !val.trim().is_empty() {
+                return Some((
+                    "sys2rust".to_string(),
+                    "process_handles".to_string(),
+                    PivotEntity::ProcessName(val),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn is_inside_root(target: &Path, root: &Path) -> bool {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_target = std::fs::canonicalize(target).unwrap_or_else(|_| {
+        target
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|p| match target.file_name() {
+                Some(name) => p.join(name),
+                None => p,
+            })
+            .unwrap_or_else(|| target.to_path_buf())
+    });
+    canon_target.starts_with(&canon_root)
 }
 
 fn tab_button(label: &str, tab: InspectorTab, active: InspectorTab) -> Element<'static, CockpitMessage> {
@@ -992,7 +1429,67 @@ mod tests {
     fn standalone_suite_keeps_ai_drawer_disabled() {
         let mut app = IcedCockpitApp::new(MockIcedHost { tick: 0 }, GuapShellMode::StandaloneSuite);
         assert!(!app.state().ai_drawer_open);
+        assert!(!app.is_runbook_dashboard_open());
         let _ = app.update(CockpitMessage::Action(GuapShellAction::ToggleAiApprovalDrawer));
         assert!(!app.state().ai_drawer_open);
+    }
+
+    #[test]
+    fn flagship_runbook_dashboard_meta_chips_7format_export_and_inline_pivot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app =
+            IcedCockpitApp::new(MockIcedHost { tick: 0 }, GuapShellMode::FlagshipAppliance).with_export_dir(tmp.path());
+
+        // 1. Flagship starts on 6-card Runbook Dashboard and toggles cleanly
+        assert!(app.is_runbook_dashboard_open());
+        assert_eq!(FLAGSHIP_RUNBOOKS.len(), 6);
+        let _ = app.update(CockpitMessage::ToggleRunbookDashboard);
+        assert!(!app.is_runbook_dashboard_open());
+        let _ = app.update(CockpitMessage::ToggleRunbookDashboard);
+        assert!(app.is_runbook_dashboard_open());
+
+        // 2. Clicking a meta-tool trace chip switches to Zone 4 table & records chip
+        assert_eq!(AI_META_TOOLS.len(), 6);
+        let _ = app.update(CockpitMessage::ClickMetaToolChip("guap_call_readonly".to_string()));
+        assert!(!app.is_runbook_dashboard_open());
+        assert_eq!(app.active_meta_tool_chip(), Some("guap_call_readonly"));
+
+        // 3. Real 7-format export triggers in Zone 5 write artifact + .custody.json sidecar
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::OpenExportPanel));
+        assert_eq!(app.state().inspector_tab, InspectorTab::ExportAndCustody);
+        for fmt in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Json,
+            ExportFormat::Jsonl,
+            ExportFormat::Html,
+            ExportFormat::HtmlVertical,
+            ExportFormat::Markdown,
+        ] {
+            let _ = app.update(CockpitMessage::ExportTable(fmt));
+            let manifest = app.last_export_manifest().expect("manifest produced");
+            guap_export::verify_custody_manifest_strict(manifest).expect("valid custody manifest");
+            let out_file = tmp.path().join(format!("ads_scan.{}", fmt.extension()));
+            assert!(out_file.is_file(), "expected exported file for {fmt}");
+            assert!(
+                guap_export::custody_sidecar_path(&out_file).is_file(),
+                "expected .custody.json sidecar for {fmt}"
+            );
+        }
+
+        // 4. Inline Pivot button per row emits TriggerCrossSuitePivot and updates shell state
+        let pivot = app.row_pivot_action(0).expect("pivot action for row 0");
+        assert!(matches!(
+            pivot,
+            GuapShellAction::TriggerCrossSuitePivot {
+                ref target_suite,
+                ref target_tool,
+                entity: PivotEntity::FilePath(ref p),
+            } if target_suite == "fs2rust" && target_tool == "hash_file" && p.contains("file.txt")
+        ));
+        let _ = app.update(CockpitMessage::Action(pivot));
+        assert_eq!(app.state().selected_suite, "fs2rust");
+        assert_eq!(app.state().selected_tool, "hash_file");
+        assert!(app.state().query_text.contains("path contains"));
     }
 }

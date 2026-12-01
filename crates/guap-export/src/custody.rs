@@ -4,10 +4,40 @@ use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use guap_table::TargetProfile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::ExportError;
+
+/// Hardware/OS mount verification metadata captured in forensic profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountVerification {
+    pub block_device: String,
+    pub fs_type: String,
+    pub mount_flags: Vec<String>,
+    pub is_read_only_verified: bool,
+}
+
+impl MountVerification {
+    /// Returns true when read-only verification succeeded and all strict forensic
+    /// mount flags (`ro`, `noatime`, `nodev`, `noexec`) are present.
+    pub fn has_strict_forensic_flags(&self) -> bool {
+        if !self.is_read_only_verified {
+            return false;
+        }
+        let required_flags = ["ro", "noatime", "nodev", "noexec"];
+        required_flags.iter().all(|rf| self.mount_flags.iter().any(|f| f == rf))
+    }
+}
+
+/// Edge-case conditions observed during live or USB forensic triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EdgeCaseFlag {
+    VolumeEncrypted,
+    HibernationActive,
+    LiveOnlySkipped,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyLeaf {
@@ -32,6 +62,34 @@ pub struct CustodyManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_merkle_root_sha256: Option<String>,
     pub leaves: Vec<CustodyLeaf>,
+    #[serde(default)]
+    pub target_profile: TargetProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_verification: Option<MountVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_manifest_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_case_flags: Vec<EdgeCaseFlag>,
+}
+
+impl CustodyManifest {
+    /// Cryptographically chains this manifest to a parent baseline [`CustodyManifest`].
+    pub fn chain_from_parent(&mut self, parent: &CustodyManifest) {
+        self.parent_manifest_sha256 = Some(parent.merkle_root_sha256.clone());
+        self.parent_manifest_sha512 = Some(parent.merkle_root_sha512.clone());
+    }
+
+    /// Verifies that both parent SHA-256 and SHA-512 Merkle root links match `parent`.
+    pub fn verify_parent_link(&self, parent: &CustodyManifest) -> bool {
+        if parent.merkle_root_sha256.is_empty() || parent.merkle_root_sha512.is_empty() {
+            return false;
+        }
+        let sha256_match = self.parent_manifest_sha256.as_deref() == Some(parent.merkle_root_sha256.as_str());
+        let sha512_match = self.parent_manifest_sha512.as_deref() == Some(parent.merkle_root_sha512.as_str());
+        sha256_match && sha512_match
+    }
 }
 
 /// Verification policy for [`CustodyManifest`] integrity checks.
@@ -188,6 +246,11 @@ pub fn try_build_custody_manifest(
         merkle_root_sha512: compute_merkle_root_sha512(&sha512_leaves),
         metadata_merkle_root_sha256,
         leaves,
+        target_profile: TargetProfile::default(),
+        mount_verification: None,
+        parent_manifest_sha256: None,
+        parent_manifest_sha512: None,
+        edge_case_flags: Vec::new(),
     })
 }
 
@@ -215,6 +278,11 @@ pub fn build_custody_manifest(
         merkle_root_sha512: compute_merkle_root_sha512(&sha512_leaves),
         metadata_merkle_root_sha256,
         leaves,
+        target_profile: TargetProfile::default(),
+        mount_verification: None,
+        parent_manifest_sha256: None,
+        parent_manifest_sha512: None,
+        edge_case_flags: Vec::new(),
     }
 }
 
@@ -324,4 +392,101 @@ pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> R
     let json = serde_json::to_vec_pretty(manifest)?;
     fs::write(path, json)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_verification_checks_strict_forensic_flags() {
+        let strict = MountVerification {
+            block_device: "/dev/nvme0n1p3".to_string(),
+            fs_type: "ntfs".to_string(),
+            mount_flags: vec![
+                "ro".to_string(),
+                "noatime".to_string(),
+                "nodev".to_string(),
+                "noexec".to_string(),
+                "nosuid".to_string(),
+            ],
+            is_read_only_verified: true,
+        };
+        assert!(strict.has_strict_forensic_flags());
+
+        let missing_noexec = MountVerification {
+            mount_flags: vec!["ro".to_string(), "noatime".to_string(), "nodev".to_string()],
+            ..strict.clone()
+        };
+        assert!(!missing_noexec.has_strict_forensic_flags());
+
+        let unverified = MountVerification {
+            is_read_only_verified: false,
+            ..strict
+        };
+        assert!(!unverified.has_strict_forensic_flags());
+    }
+
+    #[test]
+    fn custody_manifest_chaining_verification_and_backwards_compat() {
+        let parent_leaves = vec![CustodyLeaf {
+            index: 0,
+            path: "baseline.csv".to_string(),
+            size_bytes: 64,
+            sha256: sha256_hex(b"baseline"),
+            sha512: sha512_hex(b"baseline"),
+        }];
+        let parent = try_build_custody_manifest("guap-baseline", "0.1.0", parent_leaves).unwrap();
+        verify_custody_manifest(&parent).unwrap();
+
+        let child_leaves = vec![CustodyLeaf {
+            index: 0,
+            path: "post_incident.json".to_string(),
+            size_bytes: 128,
+            sha256: sha256_hex(b"post"),
+            sha512: sha512_hex(b"post"),
+        }];
+        let mut child = try_build_custody_manifest("guap-usb-triage", "0.1.0", child_leaves).unwrap();
+        child.target_profile = TargetProfile::UsbForensics;
+        child.edge_case_flags = vec![EdgeCaseFlag::HibernationActive, EdgeCaseFlag::LiveOnlySkipped];
+        child.mount_verification = Some(MountVerification {
+            block_device: "/dev/sdb1".to_string(),
+            fs_type: "ntfs".to_string(),
+            mount_flags: vec![
+                "ro".to_string(),
+                "noatime".to_string(),
+                "nodev".to_string(),
+                "noexec".to_string(),
+            ],
+            is_read_only_verified: true,
+        });
+        assert!(!child.verify_parent_link(&parent));
+
+        child.chain_from_parent(&parent);
+        assert!(child.verify_parent_link(&parent));
+        verify_custody_manifest(&child).unwrap();
+        verify_custody_manifest_strict(&child).unwrap();
+
+        // Tampering with either parent hash breaks verify_parent_link
+        let mut tampered_256 = child.clone();
+        tampered_256.parent_manifest_sha256 = Some(sha256_hex(b"forged"));
+        assert!(!tampered_256.verify_parent_link(&parent));
+
+        let mut tampered_512 = child.clone();
+        tampered_512.parent_manifest_sha512 = Some(sha512_hex(b"forged"));
+        assert!(!tampered_512.verify_parent_link(&parent));
+
+        // Legacy JSON missing new additive fields deserializes cleanly via #[serde(default)]
+        let mut legacy_val = serde_json::to_value(&parent).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("target_profile");
+        obj.remove("mount_verification");
+        obj.remove("parent_manifest_sha256");
+        obj.remove("parent_manifest_sha512");
+        obj.remove("edge_case_flags");
+        let deserialized: CustodyManifest = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(deserialized.target_profile, TargetProfile::LiveHost);
+        assert!(deserialized.edge_case_flags.is_empty());
+        verify_custody_manifest(&deserialized).unwrap();
+    }
 }

@@ -270,6 +270,37 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
             }
         }
     }
+
+    /// Returns an immutable reference to the active `TableSnapshot`, if loaded.
+    pub fn current_snapshot(&self) -> Option<&guap_table::TableSnapshot> {
+        self.state.shell.current_snapshot.as_ref()
+    }
+}
+
+/// Launches the native Win32 5-zone cockpit window for any [`SuiteWorkbenchHost`].
+///
+/// Under `--no-default-features`, non-Windows targets, or test builds without a Common-Controls v6
+/// manifest, this safely returns an error stub instead of linking `COMCTL32.dll`.
+#[cfg(all(windows, feature = "native-host", not(test)))]
+pub fn run_win32_cockpit<H: SuiteWorkbenchHost + 'static>(
+    host: H,
+    mode: GuapShellMode,
+    title: impl Into<String>,
+) -> anyhow::Result<()> {
+    crate::host::run_win32_cockpit_native(host, mode, title.into())
+}
+
+/// Launches the native Win32 5-zone cockpit window for any [`SuiteWorkbenchHost`].
+///
+/// Under `--no-default-features`, non-Windows targets, or test builds without a Common-Controls v6
+/// manifest, this safely returns an error stub instead of linking `COMCTL32.dll`.
+#[cfg(not(all(windows, feature = "native-host", not(test))))]
+pub fn run_win32_cockpit<H: SuiteWorkbenchHost + 'static>(
+    _host: H,
+    _mode: GuapShellMode,
+    _title: impl Into<String>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("guap-gui-win32 native cockpit host requires Windows, feature \"native-host\", and non-test build")
 }
 
 #[cfg(test)]
@@ -480,5 +511,44 @@ mod tests {
             cockpit.state().shell.approval_cards[0].status,
             ApprovalStatus::Executed { can_undo: false, .. }
         ));
+    }
+
+    #[test]
+    fn run_win32_cockpit_stub_and_cli_pivot_menu_work_headlessly() {
+        let err = run_win32_cockpit(
+            MockSuiteHost { version: 0 },
+            GuapShellMode::StandaloneSuite,
+            "sys2rust Cockpit",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("native cockpit host"));
+
+        let mut cockpit = Win32CockpitWindow::new(MockSuiteHost { version: 0 }, GuapShellMode::StandaloneSuite);
+        assert!(!cockpit.state().shell.ai_drawer_open);
+
+        // Bidirectional CLI -> GUI hydration
+        cockpit.dispatch(GuapShellAction::ApplyCliString(
+            "sys2rust proc_list --filter \"pid > 1000\"".to_string(),
+        ));
+        assert_eq!(cockpit.state().shell.query_text, "pid > 1000");
+
+        // Invalid CLI surfaces banner without panicking
+        cockpit.dispatch(GuapShellAction::ApplyCliString("sys2rust --bad".to_string()));
+        assert!(
+            cockpit
+                .state()
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("CLI parse error"))
+        );
+
+        // TrackPopupMenu pivot items populated for typed entities
+        let pid_pivots = Win32ShellState::build_pivot_menu_items(&PivotEntity::Pid(4812));
+        assert_eq!(pid_pivots.len(), 3);
+        assert_eq!(pid_pivots[0].target_suite, "sys2rust");
+        let sha_pivots = Win32ShellState::build_pivot_menu_items(&PivotEntity::Sha256("abcd".to_string()));
+        assert_eq!(sha_pivots.len(), 1);
+        assert_eq!(sha_pivots[0].target_suite, "fs2rust");
     }
 }

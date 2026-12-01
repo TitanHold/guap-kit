@@ -3,12 +3,13 @@ use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
 
-use guap_export::ExportFormat;
+use guap_export::{ExportFormat, ExportOptions, write_table_export};
 use guap_mcp::{ActionCommand, ActionRiskLevel};
-use guap_table::TableProvider;
+use guap_table::{GuapShellAction, GuapShellMode, InspectorTab, SuiteWorkbenchHost, TableProvider, UiPolicyPosture};
 use serde_json::Value;
 use winsafe::{self as w, co, gui, msg, prelude::*};
 
+use crate::cockpit::Win32CockpitWindow;
 use crate::dialogs::{copy_to_clipboard, pick_save_export};
 use crate::state::{
     Win32GridState, Win32TableHostConfig, format_missing_action_params_message, format_mutating_action_confirm_prompt,
@@ -839,6 +840,543 @@ pub fn run_win32_suite(
         wnd.on().wm_command(IDM_HELP_ABOUT, co::CMD::Menu, move || {
             let _ = wnd_c.hwnd().MessageBox(
                 &format!("{title_copy}\nPowered by guap-gui-win32 (WinSafe LVS_OWNERDATA)"),
+                "About",
+                co::MB::OK | co::MB::ICONINFORMATION,
+            );
+            Ok(())
+        });
+    }
+
+    let _ = wnd.run_main(None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+fn format_cockpit_inspector<H: SuiteWorkbenchHost>(cockpit: &Win32CockpitWindow<H>) -> String {
+    let shell = &cockpit.state().shell;
+    let Some(snapshot) = &shell.current_snapshot else {
+        return "Select a tool from Zone 2 to load tabular output.".to_string();
+    };
+    let row_opt = shell.selected_row.and_then(|idx| snapshot.data.rows.get(idx));
+    let raw = match shell.inspector_tab {
+        InspectorTab::StructuredJson => match row_opt {
+            Some(row) => row
+                .detail_json
+                .as_ref()
+                .and_then(|j| serde_json::to_string_pretty(j).ok())
+                .unwrap_or_else(|| {
+                    let pairs: Vec<String> = snapshot
+                        .data
+                        .schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            let val = row.cells.get(i).map(ToString::to_string).unwrap_or_default();
+                            format!("  \"{}\": {:?}", col.id, val)
+                        })
+                        .collect();
+                    format!("{{\n{}\n}}", pairs.join(",\n"))
+                }),
+            None => "No row selected.".to_string(),
+        },
+        InspectorTab::HexAndStream => match row_opt.and_then(|r| r.raw_bytes.as_deref()) {
+            Some(bytes) if !bytes.is_empty() => crate::state::format_hex_dump(bytes, 4096),
+            _ => "No raw byte payload attached to selected row.".to_string(),
+        },
+        InspectorTab::ValidationAndDiff => match &shell.latest_diff {
+            Some(diff) => format!(
+                "Pinned Diff Summary: +{} added, -{} removed, ~{} modified, {} unchanged",
+                diff.summary.added, diff.summary.removed, diff.summary.modified, diff.summary.unchanged
+            ),
+            None => "No baseline pinned. Click Pin Baseline (Ctrl+B) to compare.".to_string(),
+        },
+        InspectorTab::ExportAndCustody => format!(
+            "7-Format CWE-1236 Exporter Ready (File -> Export)\r\nCustody SHA-256: {}",
+            snapshot.custody_root_sha256.as_deref().unwrap_or("pending")
+        ),
+    };
+    raw.replace('\n', "\r\n")
+}
+
+fn sync_cockpit_listview<H: SuiteWorkbenchHost>(
+    list: &gui::ListView,
+    cockpit: &RefCell<Win32CockpitWindow<H>>,
+    status: &gui::StatusBar,
+    reset_columns: bool,
+) {
+    let (columns, row_count, status_text) = {
+        let st = cockpit.borrow();
+        let shell = &st.state().shell;
+        let cols = shell
+            .current_snapshot
+            .as_ref()
+            .map(|s| {
+                s.data
+                    .schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.label.clone(), c.width_hint))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let count = shell
+            .current_snapshot
+            .as_ref()
+            .and_then(|s| u32::try_from(s.data.rows.len()).ok())
+            .unwrap_or(0);
+        let banner = shell
+            .status_banner
+            .clone()
+            .unwrap_or_else(|| format!("{} | {}", shell.effective_policy().badge_label(), shell.selected_tool));
+        (cols, count, banner)
+    };
+
+    if reset_columns {
+        loop {
+            let count = list.cols().count().unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            if unsafe { list.hwnd().SendMessage(msg::LvmDeleteColumn { index: 0 }) }.is_err() {
+                break;
+            }
+        }
+        for (label, width_hint) in &columns {
+            let width = gui::dpi_x(i32::from((*width_hint).max(60)));
+            let _ = list.cols().add(label, width);
+        }
+    }
+
+    let _ = list.items().set_count(row_count, Some(co::LVSICF::NOINVALIDATEALL));
+    let _ = list.hwnd().InvalidateRect(None, false);
+    status.parts().set_texts(&[Some(&status_text)]);
+}
+
+pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
+    host: H,
+    mode: GuapShellMode,
+    title: String,
+) -> anyhow::Result<()> {
+    let cockpit = Rc::new(RefCell::new(Win32CockpitWindow::new(host, mode)));
+    let dark_mode = cockpit.borrow().state().shell.dark_mode;
+    let hmenu = build_main_menu(&[]).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
+    let palette = DarkPalette::new().map_err(|e| anyhow::anyhow!("Palette init failed: {e}"))?;
+
+    let wnd = gui::WindowMain::new(gui::WindowMainOpts {
+        title: &title,
+        size: gui::dpi(1360, 840),
+        style: co::WS::CAPTION
+            | co::WS::SYSMENU
+            | co::WS::CLIPCHILDREN
+            | co::WS::BORDER
+            | co::WS::VISIBLE
+            | co::WS::SIZEBOX
+            | co::WS::MINIMIZEBOX
+            | co::WS::MAXIMIZEBOX,
+        class_icon: load_icon_safe(),
+        class_bg_brush: if dark_mode {
+            gui::Brush::Handle(unsafe { palette.bg_brush.raw_copy() })
+        } else {
+            gui::Brush::Color(co::COLOR::BTNFACE)
+        },
+        menu: hmenu,
+        ..Default::default()
+    });
+
+    let mut tool_ids: Vec<String> = Vec::new();
+    let mut tool_labels: Vec<String> = Vec::new();
+    for cat in cockpit.borrow().host().domain_tree() {
+        for tool in cat.tools {
+            let badge = if tool.is_mutating { "[MUT]" } else { "[RO]" };
+            tool_labels.push(format!("{badge} {}", tool.label));
+            tool_ids.push(tool.tool_id);
+        }
+    }
+    let tool_refs: Vec<&str> = tool_labels.iter().map(String::as_str).collect();
+
+    let tool_list = gui::ListBox::new(
+        &wnd,
+        gui::ListBoxOpts {
+            position: gui::dpi(8, 8),
+            size: gui::dpi(220, 770),
+            items: &tool_refs,
+            ..Default::default()
+        },
+    );
+
+    let query_lbl = gui::Label::new(
+        &wnd,
+        gui::LabelOpts {
+            text: "GuapQuery:",
+            position: gui::dpi(236, 12),
+            size: gui::dpi(70, 20),
+            ..Default::default()
+        },
+    );
+
+    let query_edit = gui::Edit::new(
+        &wnd,
+        gui::EditOpts {
+            position: gui::dpi(310, 9),
+            width: gui::dpi_x(320),
+            height: gui::dpi_y(23),
+            ..Default::default()
+        },
+    );
+
+    let btn_refresh = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Refresh (F5)",
+            position: gui::dpi(638, 8),
+            width: gui::dpi_x(88),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let btn_pin = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Pin Baseline",
+            position: gui::dpi(732, 8),
+            width: gui::dpi_x(92),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let btn_policy = gui::Button::new(
+        &wnd,
+        gui::ButtonOpts {
+            text: "Cycle Policy",
+            position: gui::dpi(830, 8),
+            width: gui::dpi_x(92),
+            height: gui::dpi_y(25),
+            ..Default::default()
+        },
+    );
+
+    let list = gui::ListView::new(
+        &wnd,
+        gui::ListViewOpts {
+            position: gui::dpi(236, 40),
+            size: gui::dpi(700, 738),
+            control_style: co::LVS::REPORT | co::LVS::OWNERDATA | co::LVS::SHOWSELALWAYS | co::LVS::SINGLESEL,
+            control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER | co::LVS_EX::GRIDLINES,
+            ..Default::default()
+        },
+    );
+
+    let inspector = gui::Edit::new(
+        &wnd,
+        gui::EditOpts {
+            position: gui::dpi(944, 40),
+            width: gui::dpi_x(404),
+            height: gui::dpi_y(738),
+            control_style: co::ES::MULTILINE | co::ES::READONLY | co::ES::AUTOVSCROLL | co::ES::AUTOHSCROLL,
+            window_style: co::WS::CHILD | co::WS::TABSTOP | co::WS::VISIBLE | co::WS::VSCROLL | co::WS::HSCROLL,
+            ..Default::default()
+        },
+    );
+
+    let status = gui::StatusBar::new(&wnd, &[gui::SbPart::Proportional(1)]);
+
+    {
+        let wnd_c = wnd.clone();
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let query_edit_c = query_edit.clone();
+        let status_c = status.clone();
+        let cockpit_c = cockpit.clone();
+        let mono_raw = palette.mono_font.as_ref().map(|f| unsafe { f.raw_copy() });
+
+        wnd.on().wm_create(move |_| {
+            apply_title_bar_dark_mode(wnd_c.hwnd(), dark_mode);
+            if dark_mode {
+                apply_control_theme(tool_list_c.hwnd(), Some("DarkMode_Explorer"));
+                apply_control_theme(query_edit_c.hwnd(), Some("DarkMode_CFD"));
+                apply_control_theme(inspector_c.hwnd(), Some("DarkMode_Explorer"));
+            }
+            apply_listview_dark_mode(&list_c, dark_mode);
+            if let Some(ref f) = mono_raw {
+                unsafe {
+                    list_c.hwnd().SendMessage(msg::WmSetFont {
+                        hfont: f.raw_copy(),
+                        redraw: true,
+                    });
+                    inspector_c.hwnd().SendMessage(msg::WmSetFont {
+                        hfont: f.raw_copy(),
+                        redraw: true,
+                    });
+                }
+            }
+            if !tool_labels.is_empty() {
+                let _ = unsafe { tool_list_c.hwnd().SendMessage(msg::LbSetCurSel { index: Some(0) }) };
+            }
+            sync_cockpit_listview(&list_c, &cockpit_c, &status_c, true);
+            let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
+            Ok(0)
+        });
+    }
+
+    {
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        let _query_lbl_c = query_lbl;
+        wnd.on().wm_size(move |p| {
+            if p.request == co::SIZE_R::MINIMIZED || p.client_area.cx <= 0 || p.client_area.cy <= 0 {
+                return Ok(());
+            }
+            unsafe {
+                status_c.hwnd().SendMessage(msg::WmSize {
+                    request: p.request,
+                    client_area: p.client_area,
+                });
+            }
+            let w = p.client_area.cx;
+            let h = p.client_area.cy;
+            let pad = gui::dpi_x(8);
+            let top = gui::dpi_y(40);
+            let sb_h = gui::dpi_y(24);
+            let body_h = (h - top - sb_h - gui::dpi_y(6)).max(gui::dpi_y(120));
+            let sidebar_w = gui::dpi_x(220);
+            let right_x = pad + sidebar_w + pad;
+            let remaining = (w - right_x - pad).max(gui::dpi_x(300));
+            let insp_w = (remaining / 3).clamp(gui::dpi_x(260), gui::dpi_x(460));
+            let list_w = (remaining - insp_w - pad).max(gui::dpi_x(240));
+
+            let _ = tool_list_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(pad, pad),
+                w::SIZE::with(sidebar_w, (h - 2 * pad - sb_h).max(gui::dpi_y(120))),
+                co::SWP::NOZORDER,
+            );
+            let _ = list_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(right_x, top),
+                w::SIZE::with(list_w, body_h),
+                co::SWP::NOZORDER,
+            );
+            let _ = inspector_c.hwnd().SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT::with(right_x + list_w + pad, top),
+                w::SIZE::with(insp_w, body_h),
+                co::SWP::NOZORDER,
+            );
+            Ok(())
+        });
+    }
+
+    if dark_mode {
+        let bg_raw = unsafe { palette.bg_brush.raw_copy() };
+        let surf_raw = unsafe { palette.surface_brush.raw_copy() };
+        wnd.on().wm_ctl_color_static(move |p| {
+            p.hdc.SetTextColor(DARK_HEADER_TEXT)?;
+            p.hdc.SetBkColor(DARK_BG)?;
+            Ok(unsafe { bg_raw.raw_copy() })
+        });
+        let surf_raw2 = unsafe { palette.surface_brush.raw_copy() };
+        wnd.on().wm_ctl_color_edit(move |p| {
+            p.hdc.SetTextColor(DARK_TEXT)?;
+            p.hdc.SetBkColor(DARK_SURFACE)?;
+            Ok(unsafe { surf_raw2.raw_copy() })
+        });
+        wnd.on().wm_ctl_color_list_box(move |p| {
+            p.hdc.SetTextColor(DARK_TEXT)?;
+            p.hdc.SetBkColor(DARK_SURFACE)?;
+            Ok(unsafe { surf_raw.raw_copy() })
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        list.on().lvn_get_disp_info(move |p: &mut w::NMLVDISPINFO| {
+            if p.item.mask.has(co::LVIF::TEXT) && p.item.iItem >= 0 && p.item.iSubItem >= 0 {
+                let (ptr, cch_max) = p.item.raw_pszText();
+                if !ptr.is_null() && cch_max > 0 {
+                    let row_idx = p.item.iItem as usize;
+                    let col_idx = p.item.iSubItem as usize;
+                    let text = cockpit_c
+                        .try_borrow()
+                        .ok()
+                        .and_then(|st| {
+                            let snap = st.current_snapshot()?;
+                            let col_def = snap.data.schema.columns.get(col_idx)?;
+                            let row = snap.data.rows.get(row_idx)?;
+                            row.cells.get(col_idx).map(|c| c.format_human(col_def.col_type))
+                        })
+                        .unwrap_or_default();
+                    let buf = unsafe { slice::from_raw_parts_mut(ptr, cch_max as usize) };
+                    write_utf16_into_buf(&text, buf);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        list.on().lvn_item_changed(move |_| {
+            let sel = unsafe {
+                list_c.hwnd().SendMessage(msg::LvmGetNextItem {
+                    initial_index: None,
+                    relationship: co::LVNI::SELECTED,
+                })
+            };
+            if let Ok(mut st) = cockpit_c.try_borrow_mut()
+                && let Some(idx) = sel
+                && let Ok(row_idx) = usize::try_from(idx)
+            {
+                st.dispatch(GuapShellAction::SelectRow(row_idx));
+                let _ = inspector_c.set_text(&format_cockpit_inspector(&st));
+            }
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let tool_list_c = tool_list.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        tool_list.on().lbn_sel_change(move || {
+            let selected = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) };
+            if let Some(idx) = selected
+                && let Some(tool_id) = tool_ids.get(idx as usize)
+            {
+                let suite = cockpit_c.borrow().host().suite_id().to_string();
+                cockpit_c.borrow_mut().dispatch(GuapShellAction::SelectTool {
+                    suite,
+                    tool_id: tool_id.clone(),
+                });
+                sync_cockpit_listview(&list_c, &cockpit_c, &status_c, true);
+                let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
+            }
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let query_edit_c = query_edit.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        btn_refresh.on().bn_clicked(move || {
+            let qtext = query_edit_c.text().unwrap_or_default();
+            {
+                let mut st = cockpit_c.borrow_mut();
+                let suite = st.host().suite_id().to_string();
+                let tool_id = st.state().shell.selected_tool.clone();
+                if !tool_id.is_empty() {
+                    let cli = format!("{suite} {tool_id} --filter \"{qtext}\"");
+                    if qtext.trim().is_empty() {
+                        st.dispatch(GuapShellAction::RefreshActiveTool);
+                    } else {
+                        st.dispatch(GuapShellAction::ApplyCliString(cli));
+                    }
+                }
+            }
+            sync_cockpit_listview(&list_c, &cockpit_c, &status_c, false);
+            let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        btn_pin.on().bn_clicked(move || {
+            cockpit_c.borrow_mut().dispatch(GuapShellAction::TogglePinBaseline);
+            sync_cockpit_listview(&list_c, &cockpit_c, &status_c, false);
+            let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        btn_policy.on().bn_clicked(move || {
+            {
+                let mut st = cockpit_c.borrow_mut();
+                let next = match st.state().shell.effective_policy() {
+                    UiPolicyPosture::ReadOnlyOnly => UiPolicyPosture::DryRunOnly,
+                    UiPolicyPosture::DryRunOnly => UiPolicyPosture::AllowMutating,
+                    UiPolicyPosture::AllowMutating => UiPolicyPosture::ReadOnlyOnly,
+                };
+                st.dispatch(GuapShellAction::SetPolicyPosture(next));
+            }
+            sync_cockpit_listview(&list_c, &cockpit_c, &status_c, false);
+            Ok(())
+        });
+    }
+
+    for (cmd_id, fmt) in [
+        (IDM_EXPORT_CSV, ExportFormat::Csv),
+        (IDM_EXPORT_TSV, ExportFormat::Tsv),
+        (IDM_EXPORT_JSON, ExportFormat::Json),
+        (IDM_EXPORT_JSONL, ExportFormat::Jsonl),
+        (IDM_EXPORT_HTML, ExportFormat::Html),
+        (IDM_EXPORT_HTML_V, ExportFormat::HtmlVertical),
+        (IDM_EXPORT_MD, ExportFormat::Markdown),
+    ] {
+        let wnd_c = wnd.clone();
+        let cockpit_c = cockpit.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(cmd_id, co::CMD::Menu, move || {
+            let snap_opt = cockpit_c.borrow().current_snapshot().cloned();
+            let Some(snap) = snap_opt else {
+                return Ok(());
+            };
+            if let Ok(Some(path)) = pick_save_export(wnd_c.hwnd(), &snap.tool_id, fmt, None) {
+                match write_table_export(&snap.data, &path, fmt, &ExportOptions::default()) {
+                    Ok(manifest) => {
+                        let msg = format!(
+                            "Exported {} -> {} (SHA-256: {}...)",
+                            fmt,
+                            path.display(),
+                            &manifest.merkle_root_sha256[..12.min(manifest.merkle_root_sha256.len())]
+                        );
+                        status_c.parts().set_texts(&[Some(&msg)]);
+                    }
+                    Err(err) => {
+                        let _ = wnd_c.hwnd().MessageBox(
+                            &format!("Export failed: {err}"),
+                            "Export Error",
+                            co::MB::OK | co::MB::ICONERROR,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    {
+        let wnd_c = wnd.clone();
+        wnd.on().wm_command(IDM_EXIT, co::CMD::Menu, move || {
+            wnd_c.close();
+            Ok(())
+        });
+    }
+
+    {
+        let wnd_c = wnd.clone();
+        let title_copy = title.clone();
+        wnd.on().wm_command(IDM_HELP_ABOUT, co::CMD::Menu, move || {
+            let _ = wnd_c.hwnd().MessageBox(
+                &format!("{title_copy}\nPowered by guap-gui-win32 Cockpit"),
                 "About",
                 co::MB::OK | co::MB::ICONINFORMATION,
             );

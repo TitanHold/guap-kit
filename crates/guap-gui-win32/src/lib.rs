@@ -24,7 +24,7 @@ mod host;
 #[cfg(all(windows, feature = "native-host", not(test)))]
 mod theme;
 
-pub use cockpit::{DiffTint, PivotMenuItem, Win32CockpitWindow, Win32ShellState};
+pub use cockpit::{DiffTint, PivotMenuItem, Win32CockpitWindow, Win32ShellState, run_win32_cockpit};
 pub use state::{BoundActionArgs, Win32GridState, Win32TableHostConfig, format_hex_dump, write_utf16_into_buf};
 
 #[cfg(all(windows, feature = "native-host", not(test)))]

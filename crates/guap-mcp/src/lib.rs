@@ -4,13 +4,21 @@ pub mod rollback;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use guap_table::{FilterExpr, GuapQuery, SortDirection, TableData, TableError, TableProvider, TableQuery, TableSchema};
+use guap_table::{
+    FilterExpr, GuapQuery, GuapToolTargetMetadata, SortDirection, TableData, TableError, TableProvider, TableQuery,
+    TableSchema,
+};
 pub use rollback::{RollbackSnapshot, RollbackStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+
+pub mod policy {
+    pub use crate::{PolicyGate, PolicyMode};
+}
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -58,6 +66,172 @@ impl PolicyMode {
     pub const fn allows_live_mutation(self) -> bool {
         matches!(self, Self::AllowMutating)
     }
+}
+
+/// Enforces [`PolicyMode`] transitions and forensic read-only root protection.
+#[derive(Debug, Clone, Default)]
+pub struct PolicyGate {
+    mode: PolicyMode,
+    forensic_lock: bool,
+    protected_roots: Vec<PathBuf>,
+}
+
+impl PolicyGate {
+    /// Creates a policy gate initialized with the requested [`PolicyMode`].
+    pub fn new(mode: PolicyMode) -> Self {
+        Self {
+            mode,
+            forensic_lock: false,
+            protected_roots: Vec::new(),
+        }
+    }
+
+    /// Creates a forensic-locked gate pinned to [`PolicyMode::ReadOnlyOnly`] with
+    /// canonicalized/normalized protected evidence roots.
+    pub fn new_forensic_locked(protected_roots: Vec<PathBuf>) -> Self {
+        let canonicalized = protected_roots
+            .into_iter()
+            .map(|p| canonicalize_or_normalize(&p))
+            .collect();
+        Self {
+            mode: PolicyMode::ReadOnlyOnly,
+            forensic_lock: true,
+            protected_roots: canonicalized,
+        }
+    }
+
+    /// Enables or disables the forensic lock; enabling immediately forces `ReadOnlyOnly`.
+    pub fn with_forensic_lock(mut self, locked: bool) -> Self {
+        self.forensic_lock = locked;
+        if locked {
+            self.mode = PolicyMode::ReadOnlyOnly;
+        }
+        self
+    }
+
+    /// Replaces the protected evidence roots after normalizing each path.
+    pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.protected_roots = roots.into_iter().map(|p| canonicalize_or_normalize(&p)).collect();
+        self
+    }
+
+    pub fn mode(&self) -> PolicyMode {
+        self.mode
+    }
+
+    pub fn is_forensic_locked(&self) -> bool {
+        self.forensic_lock
+    }
+
+    pub fn protected_roots(&self) -> &[PathBuf] {
+        &self.protected_roots
+    }
+
+    /// Updates the active policy mode, returning JSON-RPC `-32003` if forensic lock is active.
+    pub fn set_mode(&mut self, desired_mode: PolicyMode) -> Result<(), JsonRpcError> {
+        if self.forensic_lock && desired_mode != PolicyMode::ReadOnlyOnly {
+            return Err(
+                JsonRpcError::policy_denied("Safety Refusal: Policy is forensic-locked to ReadOnlyOnly.").with_data(
+                    json!({
+                        "policy_mode": "ReadOnlyOnly",
+                        "forensic_lock": true,
+                    }),
+                ),
+            );
+        }
+        self.mode = desired_mode;
+        Ok(())
+    }
+
+    /// Returns true if `path` resolves inside any configured protected evidence root.
+    pub fn is_protected_path(&self, path: &Path) -> bool {
+        let canonical_target = canonicalize_or_normalize(path);
+        self.protected_roots
+            .iter()
+            .any(|prot| canonical_target.starts_with(prot))
+    }
+
+    /// Verifies that none of `target_paths` write into a protected evidence root while locked.
+    pub fn validate_write_paths(&self, target_paths: &[PathBuf]) -> Result<(), JsonRpcError> {
+        if !self.forensic_lock {
+            return Ok(());
+        }
+        for path in target_paths {
+            if self.is_protected_path(path) {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "Safety Refusal: Write access to protected evidence root '{}' is blocked.",
+                    path.display()
+                ))
+                .with_data(json!({
+                    "target_path": path.display().to_string(),
+                    "policy_mode": "ReadOnlyOnly",
+                    "forensic_lock": true,
+                })));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates tool target metadata and write target paths against the active policy gate.
+    pub fn validate_execution(
+        &self,
+        meta: &GuapToolTargetMetadata,
+        target_paths: &[PathBuf],
+    ) -> Result<(), JsonRpcError> {
+        if self.mode == PolicyMode::ReadOnlyOnly && meta.is_mutating {
+            return Err(JsonRpcError::policy_denied(
+                "Safety Refusal: Mutating tools are strictly prohibited in ReadOnlyOnly mode.",
+            )
+            .with_data(json!({
+                "policy_mode": "ReadOnlyOnly",
+                "forensic_lock": self.forensic_lock,
+            })));
+        }
+        self.validate_write_paths(target_paths)
+    }
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(canon_base) = std::fs::canonicalize(p) {
+            let mut out = canon_base;
+            for comp in suffix_rev.into_iter().rev() {
+                match comp {
+                    Component::Normal(s) => out.push(s),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(name) = p.file_name() else {
+            break;
+        };
+        suffix_rev.push(Component::Normal(name));
+        cur = p.parent();
+    }
+
+    // Fallback: purely lexical normalization if no existing ancestor exists.
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Error)]
@@ -167,7 +341,7 @@ pub trait ActionCommand: Send + Sync {
 pub struct McpServerRegistry {
     server_name: String,
     server_version: String,
-    policy: PolicyMode,
+    gate: PolicyGate,
     tables: BTreeMap<String, Arc<dyn TableProvider>>,
     actions: BTreeMap<String, Arc<dyn ActionCommand>>,
 }
@@ -183,7 +357,18 @@ impl McpServerRegistry {
         Self {
             server_name: "guap-mcp".to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
-            policy,
+            gate: PolicyGate::new(policy),
+            tables: BTreeMap::new(),
+            actions: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a forensic-locked MCP registry enforcing `ReadOnlyOnly` and write-root protection.
+    pub fn new_forensic_locked(protected_roots: Vec<PathBuf>) -> Self {
+        Self {
+            server_name: "guap-mcp".to_string(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            gate: PolicyGate::new_forensic_locked(protected_roots),
             tables: BTreeMap::new(),
             actions: BTreeMap::new(),
         }
@@ -195,12 +380,41 @@ impl McpServerRegistry {
         self
     }
 
+    pub fn with_forensic_lock(mut self, locked: bool) -> Self {
+        self.gate = self.gate.with_forensic_lock(locked);
+        self
+    }
+
+    pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.gate = self.gate.with_protected_roots(roots);
+        self
+    }
+
     pub fn policy(&self) -> PolicyMode {
-        self.policy
+        self.gate.mode()
+    }
+
+    pub fn is_forensic_locked(&self) -> bool {
+        self.gate.is_forensic_locked()
+    }
+
+    pub fn protected_roots(&self) -> &[PathBuf] {
+        self.gate.protected_roots()
+    }
+
+    pub fn policy_gate(&self) -> &PolicyGate {
+        &self.gate
+    }
+
+    /// Attempts to change policy mode, refusing escalation with `-32003` when forensic-locked.
+    pub fn try_set_policy(&mut self, policy: PolicyMode) -> Result<(), JsonRpcError> {
+        self.gate.set_mode(policy)
     }
 
     pub fn set_policy(&mut self, policy: PolicyMode) {
-        self.policy = policy;
+        if let Err(err) = self.gate.set_mode(policy) {
+            tracing::warn!(error = %err.message, "refused policy escalation while forensic_lock is active");
+        }
     }
 
     /// Registers a [`TableProvider`], refusing to shadow an existing action or duplicate table name.
@@ -357,6 +571,10 @@ impl McpServerRegistry {
             if !provider.is_read_only() {
                 self.enforce_mutating_gate(name, &normalized_args, false)?;
             }
+            if self.gate.is_forensic_locked() && !self.gate.protected_roots().is_empty() {
+                let write_paths = extract_write_target_paths(&normalized_args, !provider.is_read_only());
+                self.gate.validate_write_paths(&write_paths)?;
+            }
             let schema = provider.schema();
             let query = parse_table_query(&schema, &normalized_args)?;
             let data = provider.query(&query).map_err(McpToolError::from)?;
@@ -368,8 +586,12 @@ impl McpServerRegistry {
             if action.risk_level().is_mutating() {
                 self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
             }
+            if self.gate.is_forensic_locked() && !self.gate.protected_roots().is_empty() {
+                let write_paths = extract_write_target_paths(&normalized_args, action.risk_level().is_mutating());
+                self.gate.validate_write_paths(&write_paths)?;
+            }
             let mut exec_args = normalized_args;
-            if (dry_run || self.policy != PolicyMode::AllowMutating)
+            if (dry_run || self.policy() != PolicyMode::AllowMutating)
                 && let Some(obj) = exec_args.as_object_mut()
             {
                 obj.remove("confirm_destructive");
@@ -381,7 +603,12 @@ impl McpServerRegistry {
     }
 
     fn enforce_mutating_gate(&self, tool_name: &str, args: &Value, dry_run: bool) -> Result<(), JsonRpcError> {
-        match self.policy {
+        if self.gate.is_forensic_locked() {
+            return Err(JsonRpcError::policy_denied(format!(
+                "SAFETY REFUSAL: tool '{tool_name}' is mutating and blocked by forensic_lock"
+            )));
+        }
+        match self.policy() {
             PolicyMode::ReadOnlyOnly => Err(JsonRpcError::policy_denied(format!(
                 "SAFETY REFUSAL: tool '{tool_name}' is mutating and blocked under ReadOnlyOnly policy"
             ))),
@@ -569,12 +796,55 @@ impl McpServerRegistry {
         tracing::info!(
             server = %self.server_name,
             version = %self.server_version,
-            policy = ?self.policy,
+            policy = ?self.policy(),
+            forensic_lock = self.gate.is_forensic_locked(),
             "starting MCP stdio server"
         );
         let stdin = io::stdin();
         let stdout = io::stdout();
         self.serve_reader_writer(stdin.lock(), stdout.lock())
+    }
+}
+
+fn extract_write_target_paths(args: &Value, include_generic_path: bool) -> Vec<PathBuf> {
+    const WRITE_KEYS: &[&str] = &[
+        "output",
+        "output_path",
+        "output_dir",
+        "export_path",
+        "custody_dir",
+        "dest",
+        "destination",
+        "target_path",
+        "out",
+        "out_dir",
+    ];
+    let Some(obj) = args.as_object() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for key in WRITE_KEYS {
+        collect_path_values(obj.get(*key), &mut paths);
+    }
+    if include_generic_path {
+        collect_path_values(obj.get("path"), &mut paths);
+    }
+    paths
+}
+
+fn collect_path_values(value: Option<&Value>, out: &mut Vec<PathBuf>) {
+    match value {
+        Some(Value::String(s)) if !s.trim().is_empty() => out.push(PathBuf::from(s)),
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && !s.trim().is_empty()
+                {
+                    out.push(PathBuf::from(s));
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -869,5 +1139,143 @@ mod tests {
             .handle_jsonrpc_request(&json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
             .expect("valid 2.0 request succeeds");
         assert_eq!(ok["result"], json!({}));
+    }
+
+    #[test]
+    fn policy_gate_forensic_lock_blocks_escalation_and_protected_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let protected_root = temp.path().join("evidence_mnt");
+        let custody_root = temp.path().join("custody_out");
+        std::fs::create_dir_all(&protected_root).unwrap();
+        std::fs::create_dir_all(&custody_root).unwrap();
+
+        let mut gate = PolicyGate::new_forensic_locked(vec![protected_root.clone()]);
+        assert!(gate.is_forensic_locked());
+        assert_eq!(gate.mode(), PolicyMode::ReadOnlyOnly);
+
+        // Escalation attempts must return JSON-RPC -32003
+        assert_eq!(
+            gate.set_mode(PolicyMode::DryRunOnly).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+        assert_eq!(
+            gate.set_mode(PolicyMode::AllowMutating).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+        assert_eq!(gate.mode(), PolicyMode::ReadOnlyOnly);
+
+        // Mutating tool execution is blocked with -32003
+        let mutating_meta = GuapToolTargetMetadata {
+            is_mutating: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            gate.validate_execution(&mutating_meta, &[]).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+
+        // Even non-mutating write path inside protected_root is blocked with -32003
+        let ro_meta = GuapToolTargetMetadata::default();
+        let protected_target = protected_root.join("artifact.raw");
+        assert_eq!(
+            gate.validate_execution(&ro_meta, &[protected_target]).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+
+        // Traversal back into protected root is also blocked
+        let traversal_target = custody_root.join("..").join("evidence_mnt").join("leak.csv");
+        assert_eq!(
+            gate.validate_execution(&ro_meta, &[traversal_target]).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+
+        // Separate custody output directory outside protected root is permitted
+        let safe_target = custody_root.join("report.csv");
+        gate.validate_execution(&ro_meta, &[safe_target])
+            .expect("external custody write path allowed");
+    }
+
+    struct ExportPathTestAction;
+
+    impl ActionCommand for ExportPathTestAction {
+        fn command_id(&self) -> &'static str {
+            "export_table"
+        }
+
+        fn description(&self) -> &'static str {
+            "Read-only export helper"
+        }
+
+        fn risk_level(&self) -> ActionRiskLevel {
+            ActionRiskLevel::ReadOnly
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "output_path": { "type": "string" }
+                }
+            })
+        }
+
+        fn execute(&self, args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+            Ok(json!({ "exported": args.get("output_path").cloned().unwrap_or(Value::Null) }))
+        }
+    }
+
+    #[test]
+    fn mcp_registry_forensic_lock_enforces_no_escalation_and_protected_output_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let evidence_root = temp.path().join("usb_evidence");
+        let custody_root = temp.path().join("custody");
+        std::fs::create_dir_all(&evidence_root).unwrap();
+        std::fs::create_dir_all(&custody_root).unwrap();
+
+        let mut reg = McpServerRegistry::new_forensic_locked(vec![evidence_root.clone()]);
+        reg.register_action(Arc::new(ExportPathTestAction));
+
+        // Legacy set_policy and fallible try_set_policy both keep ReadOnlyOnly
+        assert_eq!(
+            reg.try_set_policy(PolicyMode::AllowMutating).unwrap_err().code,
+            JsonRpcError::POLICY_DENIED
+        );
+        reg.set_policy(PolicyMode::AllowMutating);
+        assert_eq!(reg.policy(), PolicyMode::ReadOnlyOnly);
+
+        // Output path inside protected evidence root is rejected with -32003
+        let blocked = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_table",
+                    "arguments": {
+                        "path": evidence_root.join("SYSTEM").to_string_lossy(),
+                        "output_path": evidence_root.join("report.csv").to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+        // Reading from evidence_root while writing to separate custody_root succeeds
+        let allowed = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_table",
+                    "arguments": {
+                        "path": evidence_root.join("SYSTEM").to_string_lossy(),
+                        "output_path": custody_root.join("report.csv").to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(allowed["result"]["isError"], false);
     }
 }
