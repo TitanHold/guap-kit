@@ -1,0 +1,484 @@
+//! Headless Win32 5-zone cockpit state, accelerator dispatch, and `SuiteWorkbenchHost` bridge.
+//!
+//! Compiled unconditionally (including `--no-default-features`) with zero `COMCTL32.dll`
+//! linkage so layout invariants, keyboard shortcuts, `NM_CUSTOMDRAW` diff tinting, and
+//! `-32003` safety refusals can be tested headlessly across platforms.
+
+use guap_table::{
+    ApprovalCardViewModel, DiffKind, GuapQuery, GuapShellAction, GuapShellMode, GuapShellState, InspectorTab,
+    PivotEntity, SuiteWorkbenchHost,
+};
+
+/// Win32 `NM_CUSTOMDRAW` row background tint derived from `TableTextCompare`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffTint {
+    None,
+    Added,
+    Removed,
+    Modified,
+}
+
+impl DiffTint {
+    /// Converts a `guap_table::DiffKind` into a Win32 `DiffTint`.
+    pub fn from_diff_kind(kind: Option<DiffKind>) -> Self {
+        match kind {
+            Some(DiffKind::Added) => Self::Added,
+            Some(DiffKind::Removed) => Self::Removed,
+            Some(DiffKind::Modified) => Self::Modified,
+            Some(DiffKind::Unchanged) | None => Self::None,
+        }
+    }
+
+    /// Returns a Win32 `COLORREF` (`0x00BBGGRR`) tint suitable for `NMLVCUSTOMDRAW::clrTextBk`.
+    pub fn colorref(self, dark_mode: bool) -> Option<u32> {
+        match (self, dark_mode) {
+            (Self::None, _) => None,
+            // Emerald tint (#10B981 blended onto #0F1216 / #F8FAFC)
+            (Self::Added, true) => Some(0x0024_3314),
+            (Self::Added, false) => Some(0x00E5_F7DF),
+            // Crimson tint (#EF4444 blended)
+            (Self::Removed, true) => Some(0x001E_1A3B),
+            (Self::Removed, false) => Some(0x00E2_E2FE),
+            // Amber tint (#F59E0B blended)
+            (Self::Modified, true) => Some(0x0015_2A36),
+            (Self::Modified, false) => Some(0x00C7_F3FE),
+        }
+    }
+}
+
+/// Entry for a Win32 `TrackPopupMenu` cross-suite entity pivot item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PivotMenuItem {
+    pub label: String,
+    pub target_suite: String,
+    pub target_tool: String,
+}
+
+/// Headless Win32 cockpit state wrapping `GuapShellState`.
+#[derive(Debug, Clone)]
+pub struct Win32ShellState {
+    pub shell: GuapShellState,
+}
+
+impl Win32ShellState {
+    /// Creates a new Win32 shell state for the given mode and suite defaults.
+    pub fn new(host: &dyn SuiteWorkbenchHost, mode: GuapShellMode) -> Self {
+        let mut shell = GuapShellState::new(mode, host.suite_id(), host.default_posture());
+        if let Some(first_tool) = host.domain_tree().into_iter().flat_map(|cat| cat.tools).next() {
+            shell.selected_tool = first_tool.tool_id;
+        }
+        Self { shell }
+    }
+
+    /// Translates Win32 virtual key codes (`WM_KEYDOWN` / accelerator table) into unified shell actions.
+    pub fn translate_accelerator(ctrl: bool, shift: bool, vk_code: u16) -> Option<GuapShellAction> {
+        const VK_F5: u16 = 0x74;
+        const VK_1: u16 = 0x31;
+        const VK_2: u16 = 0x32;
+        const VK_3: u16 = 0x33;
+        const VK_4: u16 = 0x34;
+        const VK_A: u16 = 0x41;
+        const VK_B: u16 = 0x42;
+        const VK_E: u16 = 0x45;
+        const VK_F: u16 = 0x46;
+        const VK_K: u16 = 0x4B;
+        const VK_L: u16 = 0x4C;
+
+        match (ctrl, shift, vk_code) {
+            (false, false, VK_F5) => Some(GuapShellAction::RefreshActiveTool),
+            (true, false, VK_K) => Some(GuapShellAction::OpenCommandPalette),
+            (true, false, VK_F) => Some(GuapShellAction::FocusGuapQuery),
+            (true, false, VK_L) => Some(GuapShellAction::ToggleLiveCliBar),
+            (true, false, VK_B) => Some(GuapShellAction::TogglePinBaseline),
+            (true, false, VK_E) => Some(GuapShellAction::OpenExportPanel),
+            (true, true, VK_A) => Some(GuapShellAction::ToggleAiApprovalDrawer),
+            (true, false, VK_1) => Some(GuapShellAction::SwitchInspectorTab(InspectorTab::StructuredJson)),
+            (true, false, VK_2) => Some(GuapShellAction::SwitchInspectorTab(InspectorTab::HexAndStream)),
+            (true, false, VK_3) => Some(GuapShellAction::SwitchInspectorTab(InspectorTab::ValidationAndDiff)),
+            (true, false, VK_4) => Some(GuapShellAction::SwitchInspectorTab(InspectorTab::ExportAndCustody)),
+            _ => None,
+        }
+    }
+
+    /// Builds context-menu pivot items for a right-clicked semantic cell entity.
+    pub fn build_pivot_menu_items(entity: &PivotEntity) -> Vec<PivotMenuItem> {
+        match entity {
+            PivotEntity::Pid(_) | PivotEntity::ProcessName(_) => vec![
+                PivotMenuItem {
+                    label: "Inspect Kernel Handles & Threads (sys2rust)".to_string(),
+                    target_suite: "sys2rust".to_string(),
+                    target_tool: "process_handles".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Filter Active TCP/UDP Sockets (net2rust)".to_string(),
+                    target_suite: "net2rust".to_string(),
+                    target_tool: "socket_table".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Correlate EVTX 4688 Process Creation (forensics2rust)".to_string(),
+                    target_suite: "forensics2rust".to_string(),
+                    target_tool: "evtx_process_create".to_string(),
+                },
+            ],
+            PivotEntity::FilePath(_) => vec![
+                PivotMenuItem {
+                    label: "Compute 5x Cryptographic Hashes (fs2rust)".to_string(),
+                    target_suite: "fs2rust".to_string(),
+                    target_tool: "hash_file".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Inspect NTFS ADS & $UsnJrnl (fs2rust)".to_string(),
+                    target_suite: "fs2rust".to_string(),
+                    target_tool: "ntfs_ads_scan".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Inspect PE32/PE32+/.NET Headers (sys2rust)".to_string(),
+                    target_suite: "sys2rust".to_string(),
+                    target_tool: "pe_inspect".to_string(),
+                },
+            ],
+            PivotEntity::IpAddr(_) | PivotEntity::DomainOrUrl(_) => vec![
+                PivotMenuItem {
+                    label: "Offline GeoIP / WHOIS / RDAP Lookup (net2rust)".to_string(),
+                    target_suite: "net2rust".to_string(),
+                    target_tool: "osint_lookup".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Search Browser Cache & History (chrome2rust)".to_string(),
+                    target_suite: "chrome2rust".to_string(),
+                    target_tool: "history_search".to_string(),
+                },
+            ],
+            PivotEntity::RegistryKey(_) => vec![
+                PivotMenuItem {
+                    label: "Inspect regf Hive Key & LastWrite (forensics2rust)".to_string(),
+                    target_suite: "forensics2rust".to_string(),
+                    target_tool: "hive_key_inspect".to_string(),
+                },
+                PivotMenuItem {
+                    label: "Audit Startup / ShellEx Registration (sys2rust)".to_string(),
+                    target_suite: "sys2rust".to_string(),
+                    target_tool: "startup_audit".to_string(),
+                },
+            ],
+            PivotEntity::Sha256(_) => vec![PivotMenuItem {
+                label: "Find Matching Hash Across Target Volume (fs2rust)".to_string(),
+                target_suite: "fs2rust".to_string(),
+                target_tool: "hash_match".to_string(),
+            }],
+        }
+    }
+
+    /// Returns the `NM_CUSTOMDRAW` diff tint for a visible row index.
+    pub fn row_diff_tint(&self, row_idx: usize) -> DiffTint {
+        DiffTint::from_diff_kind(self.shell.row_diff_kind(row_idx))
+    }
+}
+
+/// Reusable 5-zone Win32 cockpit controller parameterized by any `SuiteWorkbenchHost`.
+pub struct Win32CockpitWindow<H: SuiteWorkbenchHost> {
+    host: H,
+    state: Win32ShellState,
+}
+
+impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
+    /// Constructs a new cockpit window controller and populates its initial tool snapshot if available.
+    pub fn new(host: H, mode: GuapShellMode) -> Self {
+        let state = Win32ShellState::new(&host, mode);
+        let mut window = Self { host, state };
+        if !window.state.shell.selected_tool.is_empty() {
+            let _ = window.refresh_active_tool();
+        }
+        window
+    }
+
+    /// Returns an immutable reference to the underlying `Win32ShellState`.
+    pub fn state(&self) -> &Win32ShellState {
+        &self.state
+    }
+
+    /// Returns an immutable reference to the mounted `SuiteWorkbenchHost`.
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// Dispatches a `GuapShellAction`, refreshing or hydrating CLI state via `SuiteWorkbenchHost` when needed.
+    pub fn dispatch(&mut self, action: GuapShellAction) {
+        match action {
+            GuapShellAction::RefreshActiveTool => {
+                let _ = self.refresh_active_tool();
+            }
+            GuapShellAction::SelectTool { ref suite, ref tool_id } => {
+                let next_tool = tool_id.clone();
+                self.state.shell.dispatch(GuapShellAction::SelectTool {
+                    suite: suite.clone(),
+                    tool_id: next_tool,
+                });
+                let _ = self.refresh_active_tool();
+            }
+            GuapShellAction::ApplyCliString(raw_cli) => match self.host.parse_cli_into_state(&raw_cli) {
+                Ok((tool_id, query, warnings)) => {
+                    self.state.shell.selected_tool = tool_id.clone();
+                    self.state.shell.query_text = query.filter_expr.clone().unwrap_or_default();
+                    self.state.shell.cli_preview = raw_cli;
+                    if !warnings.is_empty() {
+                        self.state.shell.status_banner = Some(warnings.join(" | "));
+                    }
+                    let _ = self.execute_tool_with_query(&tool_id, &query);
+                }
+                Err(err) => {
+                    self.state.shell.status_banner = Some(format!("CLI parse error: {err}"));
+                }
+            },
+            other => self.state.shell.dispatch(other),
+        }
+    }
+
+    /// Executes the active read-only tool using the current `GuapQuery` text and target environment.
+    pub fn refresh_active_tool(&mut self) -> Result<(), String> {
+        let tool_id = self.state.shell.selected_tool.clone();
+        if tool_id.is_empty() {
+            return Err("No active tool selected".to_string());
+        }
+        let mut query = GuapQuery::new();
+        if !self.state.shell.query_text.trim().is_empty() {
+            query.filter_expr = Some(self.state.shell.query_text.clone());
+        }
+        self.execute_tool_with_query(&tool_id, &query)
+    }
+
+    /// Stages a mutating action into the shell's SQLite Approval Card list.
+    pub fn stage_action(&mut self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String> {
+        let card = self.host.stage_mutating_action(tool_id, args_json)?;
+        self.state.shell.approval_cards.push(card.clone());
+        Ok(card)
+    }
+
+    fn execute_tool_with_query(&mut self, tool_id: &str, query: &GuapQuery) -> Result<(), String> {
+        let target = self.state.shell.host_posture.target_kind.clone();
+        match self.host.execute_readonly_table(tool_id, query, &target) {
+            Ok(mut snapshot) => {
+                if snapshot.cli_preview.is_empty() {
+                    snapshot.cli_preview = self.host.build_cli_preview(tool_id, query, &target);
+                }
+                self.state.shell.set_snapshot(snapshot);
+                Ok(())
+            }
+            Err(err) => {
+                self.state.shell.status_banner = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guap_table::{
+        ApprovalStatus, CellValue, ColumnDef, ColumnType, DomainCategoryNode, DomainToolEntry, ForensicCaseLock,
+        RollbackContract, Row, TableData, TableSchema, TableSnapshot, TargetEnvironment, UiPolicyPosture,
+    };
+
+    struct MockSuiteHost {
+        version: u64,
+    }
+
+    impl SuiteWorkbenchHost for MockSuiteHost {
+        fn suite_id(&self) -> &'static str {
+            "sys2rust"
+        }
+
+        fn display_title(&self) -> &'static str {
+            "sys2rust Process & Firmware"
+        }
+
+        fn default_posture(&self) -> UiPolicyPosture {
+            UiPolicyPosture::DryRunOnly
+        }
+
+        fn domain_tree(&self) -> Vec<DomainCategoryNode> {
+            vec![DomainCategoryNode {
+                category_id: "proc".to_string(),
+                label: "Processes".to_string(),
+                tools: vec![DomainToolEntry {
+                    tool_id: "proc_list".to_string(),
+                    label: "Process List".to_string(),
+                    is_mutating: false,
+                    target_mode_label: "Dual".to_string(),
+                }],
+            }]
+        }
+
+        fn execute_readonly_table(
+            &self,
+            tool_id: &str,
+            query: &GuapQuery,
+            target: &TargetEnvironment,
+        ) -> Result<TableSnapshot, String> {
+            let schema = TableSchema::new(
+                tool_id,
+                "Processes",
+                vec![
+                    ColumnDef::new("pid", "PID", ColumnType::Uint),
+                    ColumnDef::new("name", "Name", ColumnType::Text),
+                ],
+            );
+            let rows = if self.version == 0 {
+                vec![
+                    Row::new(
+                        1,
+                        vec![CellValue::Uint(1044), CellValue::Text("svchost.exe".to_string())],
+                    ),
+                    Row::new(2, vec![CellValue::Uint(4812), CellValue::Text("agent.exe".to_string())]),
+                ]
+            } else {
+                vec![
+                    Row::new(
+                        1,
+                        vec![CellValue::Uint(1044), CellValue::Text("svchost.exe".to_string())],
+                    ),
+                    Row::new(
+                        2,
+                        vec![CellValue::Uint(4812), CellValue::Text("agent_v2.exe".to_string())],
+                    ),
+                    Row::new(3, vec![CellValue::Uint(9001), CellValue::Text("new.exe".to_string())]),
+                ]
+            };
+            let total = rows.len();
+            Ok(TableSnapshot {
+                tool_id: tool_id.to_string(),
+                data: TableData {
+                    schema,
+                    rows,
+                    total_rows: total,
+                },
+                cli_preview: self.build_cli_preview(tool_id, query, target),
+                custody_root_sha256: Some("abc123".to_string()),
+            })
+        }
+
+        fn build_cli_preview(&self, tool_id: &str, query: &GuapQuery, _target: &TargetEnvironment) -> String {
+            match &query.filter_expr {
+                Some(expr) => format!("sys2rust {tool_id} --filter \"{expr}\""),
+                None => format!("sys2rust {tool_id}"),
+            }
+        }
+
+        fn parse_cli_into_state(&mut self, raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
+            if raw_cli.contains("--bad") {
+                return Err("unknown flag --bad".to_string());
+            }
+            let mut query = GuapQuery::new();
+            query.filter_expr = Some("pid > 1000".to_string());
+            Ok(("proc_list".to_string(), query, Vec::new()))
+        }
+
+        fn stage_mutating_action(&self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String> {
+            Ok(ApprovalCardViewModel {
+                card_id: "win32-card-1".to_string(),
+                suite: "sys2rust".to_string(),
+                tool_name: tool_id.to_string(),
+                cli_preview: format!("sys2rust {tool_id}"),
+                json_rpc_args: args_json.to_string(),
+                dry_run_diff_summary: vec!["Terminate PID 4812".to_string()],
+                validation_warnings: Vec::new(),
+                rollback: RollbackContract::IrreversibleConfirmToken {
+                    required_token: "PID4812".to_string(),
+                },
+                status: ApprovalStatus::Pending,
+            })
+        }
+    }
+
+    #[test]
+    fn accelerators_map_all_unified_cockpit_shortcuts() {
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x4B),
+            Some(GuapShellAction::OpenCommandPalette)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x46),
+            Some(GuapShellAction::FocusGuapQuery)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x4C),
+            Some(GuapShellAction::ToggleLiveCliBar)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x42),
+            Some(GuapShellAction::TogglePinBaseline)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(false, false, 0x74),
+            Some(GuapShellAction::RefreshActiveTool)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x45),
+            Some(GuapShellAction::OpenExportPanel)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, true, 0x41),
+            Some(GuapShellAction::ToggleAiApprovalDrawer)
+        );
+        assert_eq!(
+            Win32ShellState::translate_accelerator(true, false, 0x33),
+            Some(GuapShellAction::SwitchInspectorTab(InspectorTab::ValidationAndDiff))
+        );
+    }
+
+    #[test]
+    fn win32_cockpit_enforces_forensic_lock_token_gate_and_diff_tints() {
+        let mut cockpit = Win32CockpitWindow::new(MockSuiteHost { version: 0 }, GuapShellMode::FlagshipAppliance);
+        assert_eq!(cockpit.state().shell.selected_tool, "proc_list");
+        assert!(cockpit.state().shell.current_snapshot.is_some());
+
+        // Pin baseline and simulate updated host snapshot
+        cockpit.dispatch(GuapShellAction::TogglePinBaseline);
+        cockpit.host.version = 1;
+        cockpit.dispatch(GuapShellAction::RefreshActiveTool);
+
+        assert_eq!(cockpit.state().row_diff_tint(0), DiffTint::None);
+        assert_eq!(cockpit.state().row_diff_tint(1), DiffTint::Modified);
+        assert_eq!(cockpit.state().row_diff_tint(2), DiffTint::Added);
+        assert!(DiffTint::Added.colorref(true).is_some());
+
+        // Stage and test ForensicCaseLock -32003 refusal
+        let card = cockpit.stage_action("proc_kill", "{\"pid\":4812}").expect("staged");
+        cockpit.dispatch(GuapShellAction::ToggleForensicCaseLock(Some(ForensicCaseLock {
+            enabled: true,
+            case_id: "INC-204".to_string(),
+            evidence_id: "EV-01".to_string(),
+            examiner: "analyst".to_string(),
+            bates_prefix: None,
+        })));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("PID4812".to_string()),
+        });
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+
+        // Release lock, arm mutating, require exact token
+        cockpit.dispatch(GuapShellAction::ToggleForensicCaseLock(None));
+        cockpit.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::AllowMutating));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("WRONG".to_string()),
+        });
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id,
+            typed_confirmation: Some("PID4812".to_string()),
+        });
+        assert!(matches!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::Executed { can_undo: false, .. }
+        ));
+    }
+}

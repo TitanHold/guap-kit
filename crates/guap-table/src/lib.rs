@@ -6,6 +6,7 @@ pub mod filter;
 pub mod model;
 pub mod provider;
 pub mod query;
+pub mod shell;
 
 pub use compare::{CellChange, DiffKind, DiffRow, DiffSummary, TableDiff, TableTextCompare};
 pub use error::TableError;
@@ -13,3 +14,8 @@ pub use filter::{CompareOp, CompiledFilter, FilterExpr};
 pub use model::{CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableQuery, TableSchema};
 pub use provider::{InMemoryTableProvider, TableProvider, apply_query};
 pub use query::GuapQuery;
+pub use shell::{
+    ApprovalCardViewModel, ApprovalStatus, DomainCategoryNode, DomainToolEntry, ForensicCaseLock, GuapShellAction,
+    GuapShellMode, GuapShellState, HostTargetPosture, InspectorTab, PivotEntity, RollbackContract, SuiteWorkbenchHost,
+    TableSnapshot, TargetEnvironment, UiPolicyPosture, pivot_entity_filter,
+};
