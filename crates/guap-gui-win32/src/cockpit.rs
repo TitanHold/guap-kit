@@ -5,8 +5,8 @@
 //! `-32003` safety refusals can be tested headlessly across platforms.
 
 use guap_table::{
-    ApprovalCardViewModel, DiffKind, GuapQuery, GuapShellAction, GuapShellMode, GuapShellState, InspectorTab,
-    PivotEntity, SuiteWorkbenchHost,
+    ApprovalCardViewModel, ApprovalStatus, DiffKind, GuapQuery, GuapShellAction, GuapShellMode, GuapShellState,
+    InspectorTab, PivotEntity, RollbackContract, SuiteWorkbenchHost,
 };
 
 /// Win32 `NM_CUSTOMDRAW` row background tint derived from `TableTextCompare`.
@@ -230,7 +230,117 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
                     self.state.shell.status_banner = Some(format!("CLI parse error: {err}"));
                 }
             },
+            GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            } => {
+                self.handle_approve_card_action(card_id, typed_confirmation);
+            }
+            GuapShellAction::UndoExecutedCard { card_id } => {
+                self.handle_undo_card_action(card_id);
+            }
             other => self.state.shell.dispatch(other),
+        }
+    }
+
+    fn handle_approve_card_action(&mut self, card_id: String, typed_confirmation: Option<String>) {
+        let Some(idx) = self
+            .state
+            .shell
+            .approval_cards
+            .iter()
+            .position(|c| c.card_id == card_id)
+        else {
+            self.state.shell.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        };
+
+        if !matches!(
+            self.state.shell.approval_cards[idx].status,
+            ApprovalStatus::Pending | ApprovalStatus::RefusedReadOnlyLock
+        ) {
+            self.state.shell.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        }
+
+        if !self.state.shell.effective_policy().is_mutating_allowed() {
+            self.state.shell.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        }
+
+        if let RollbackContract::IrreversibleConfirmToken { required_token } =
+            &self.state.shell.approval_cards[idx].rollback
+        {
+            let provided = typed_confirmation.as_deref().unwrap_or_default().trim();
+            if provided != required_token {
+                self.state.shell.dispatch(GuapShellAction::ApproveCard {
+                    card_id,
+                    typed_confirmation,
+                });
+                return;
+            }
+        }
+
+        match self.host.approve_mutating_card(&card_id, "win32-operator") {
+            Some(Ok(updated)) => {
+                self.state.shell.status_banner = Some(approval_card_banner(&updated));
+                self.state.shell.approval_cards[idx] = updated;
+            }
+            Some(Err(err)) => {
+                self.state.shell.status_banner = Some(format!("Approval execution failed for {card_id}: {err}"));
+            }
+            None => {
+                self.state.shell.dispatch(GuapShellAction::ApproveCard {
+                    card_id,
+                    typed_confirmation,
+                });
+            }
+        }
+    }
+
+    fn handle_undo_card_action(&mut self, card_id: String) {
+        if !self.state.shell.effective_policy().is_mutating_allowed() {
+            self.state.shell.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        }
+        let Some(idx) = self
+            .state
+            .shell
+            .approval_cards
+            .iter()
+            .position(|c| c.card_id == card_id)
+        else {
+            self.state.shell.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        };
+        if !matches!(
+            self.state.shell.approval_cards[idx].status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ) {
+            self.state.shell.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        }
+
+        match self.host.undo_executed_card(&card_id, "win32-operator") {
+            Some(Ok(updated)) => {
+                self.state.shell.status_banner = Some(undo_card_banner(&updated));
+                self.state.shell.approval_cards[idx] = updated;
+            }
+            Some(Err(err)) => {
+                self.state.shell.status_banner = Some(format!("Rollback failed for {card_id}: {err}"));
+            }
+            None => {
+                self.state.shell.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            }
         }
     }
 
@@ -277,6 +387,44 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
     }
 }
 
+fn approval_card_banner(card: &ApprovalCardViewModel) -> String {
+    match &card.status {
+        ApprovalStatus::Executed {
+            custody_root_sha256,
+            can_undo: true,
+        } => {
+            let short: String = custody_root_sha256.chars().take(12).collect();
+            format!(
+                "Executed reversible card {} (1-Click Undo ready, custody {short})",
+                card.card_id
+            )
+        }
+        ApprovalStatus::Executed {
+            custody_root_sha256,
+            can_undo: false,
+        } => {
+            let short: String = custody_root_sha256.chars().take(12).collect();
+            format!("Executed irreversible card {} (custody {short})", card.card_id)
+        }
+        ApprovalStatus::RefusedReadOnlyLock => {
+            "-32003 SAFETY REFUSAL: Approval blocked while ReadOnlyOnly or DryRunOnly posture is active".to_string()
+        }
+        ApprovalStatus::RolledBack => format!("Rolled back card {} via CustodyManifest", card.card_id),
+        ApprovalStatus::Pending => format!("Approval Card {} remains pending", card.card_id),
+        ApprovalStatus::Rejected => format!("Approval Card {} rejected", card.card_id),
+    }
+}
+
+fn undo_card_banner(card: &ApprovalCardViewModel) -> String {
+    match &card.status {
+        ApprovalStatus::RolledBack => format!("Rolled back card {} via CustodyManifest", card.card_id),
+        ApprovalStatus::RefusedReadOnlyLock => {
+            "-32003 SAFETY REFUSAL: Rollback blocked while ReadOnlyOnly or DryRunOnly posture is active".to_string()
+        }
+        _ => format!("Updated card {} rollback status", card.card_id),
+    }
+}
+
 /// Launches the native Win32 5-zone cockpit window for any [`SuiteWorkbenchHost`].
 ///
 /// Under `--no-default-features`, non-Windows targets, or test builds without a Common-Controls v6
@@ -307,8 +455,8 @@ pub fn run_win32_cockpit<H: SuiteWorkbenchHost + 'static>(
 mod tests {
     use super::*;
     use guap_table::{
-        ApprovalStatus, CellValue, ColumnDef, ColumnType, DomainCategoryNode, DomainToolEntry, ForensicCaseLock,
-        RollbackContract, Row, TableData, TableSchema, TableSnapshot, TargetEnvironment, UiPolicyPosture,
+        CellValue, ColumnDef, ColumnType, DomainCategoryNode, DomainToolEntry, ForensicCaseLock, Row, TableData,
+        TableSchema, TableSnapshot, TargetEnvironment, UiPolicyPosture,
     };
 
     struct MockSuiteHost {
@@ -550,5 +698,330 @@ mod tests {
         let sha_pivots = Win32ShellState::build_pivot_menu_items(&PivotEntity::Sha256("abcd".to_string()));
         assert_eq!(sha_pivots.len(), 1);
         assert_eq!(sha_pivots[0].target_suite, "fs2rust");
+    }
+
+    struct DelegatingMockWin32Host {
+        approve_calls: std::sync::Mutex<Vec<(String, String)>>,
+        undo_calls: std::sync::Mutex<Vec<(String, String)>>,
+        approve_result: std::sync::Mutex<Option<Result<ApprovalCardViewModel, String>>>,
+        undo_result: std::sync::Mutex<Option<Result<ApprovalCardViewModel, String>>>,
+        irreversible: bool,
+    }
+
+    impl DelegatingMockWin32Host {
+        fn new(irreversible: bool) -> Self {
+            Self {
+                approve_calls: std::sync::Mutex::new(Vec::new()),
+                undo_calls: std::sync::Mutex::new(Vec::new()),
+                approve_result: std::sync::Mutex::new(None),
+                undo_result: std::sync::Mutex::new(None),
+                irreversible,
+            }
+        }
+    }
+
+    impl SuiteWorkbenchHost for DelegatingMockWin32Host {
+        fn suite_id(&self) -> &'static str {
+            "sys2rust"
+        }
+
+        fn display_title(&self) -> &'static str {
+            "sys2rust"
+        }
+
+        fn default_posture(&self) -> UiPolicyPosture {
+            UiPolicyPosture::AllowMutating
+        }
+
+        fn domain_tree(&self) -> Vec<DomainCategoryNode> {
+            Vec::new()
+        }
+
+        fn execute_readonly_table(
+            &self,
+            _tool_id: &str,
+            _query: &GuapQuery,
+            _target: &TargetEnvironment,
+        ) -> Result<TableSnapshot, String> {
+            Err("unused".to_string())
+        }
+
+        fn build_cli_preview(&self, tool_id: &str, _query: &GuapQuery, _target: &TargetEnvironment) -> String {
+            format!("sys2rust {tool_id}")
+        }
+
+        fn parse_cli_into_state(&mut self, _raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
+            Err("unused".to_string())
+        }
+
+        fn stage_mutating_action(&self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String> {
+            Ok(ApprovalCardViewModel {
+                card_id: "card-delegated".to_string(),
+                suite: "sys2rust".to_string(),
+                tool_name: tool_id.to_string(),
+                cli_preview: format!("sys2rust {tool_id}"),
+                json_rpc_args: args_json.to_string(),
+                dry_run_diff_summary: vec!["preview".to_string()],
+                validation_warnings: Vec::new(),
+                rollback: if self.irreversible {
+                    RollbackContract::IrreversibleConfirmToken {
+                        required_token: "CONFIRM42".to_string(),
+                    }
+                } else {
+                    RollbackContract::ReversibleSnapshot {
+                        snapshot_manifest_path: "custody/snap.json".to_string(),
+                    }
+                },
+                status: ApprovalStatus::Pending,
+            })
+        }
+
+        fn approve_mutating_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((card_id.to_string(), actor.to_string()));
+            self.approve_result.lock().unwrap().clone()
+        }
+
+        fn undo_executed_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+            self.undo_calls
+                .lock()
+                .unwrap()
+                .push((card_id.to_string(), actor.to_string()));
+            self.undo_result.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn win32_cockpit_enforces_preconditions_before_host_delegation() {
+        let mut cockpit = Win32CockpitWindow::new(DelegatingMockWin32Host::new(true), GuapShellMode::FlagshipAppliance);
+        let card = cockpit.stage_action("svc_restart", "{}").expect("staged");
+
+        // 1. DryRunOnly blocks approval without calling host
+        cockpit.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::DryRunOnly));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("CONFIRM42".to_string()),
+        });
+        assert!(cockpit.host().approve_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+
+        // 2. UsbForensics blocks approval without calling host
+        cockpit.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::AllowMutating));
+        cockpit.state.shell.host_posture.target_kind = TargetEnvironment::UsbForensics {
+            evidence_root: "E:\\ev".to_string(),
+            custody_dir: "C:\\custody".to_string(),
+        };
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("CONFIRM42".to_string()),
+        });
+        assert!(cockpit.host().approve_calls.lock().unwrap().is_empty());
+        cockpit.state.shell.host_posture.target_kind = TargetEnvironment::LiveHost;
+
+        // 3. Token mismatch does not call host and preserves prior RefusedReadOnlyLock status
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("WRONG".to_string()),
+        });
+        assert!(cockpit.host().approve_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+
+        // 4. Undo on non-undoable card never calls host
+        cockpit.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: card.card_id.clone(),
+        });
+        assert!(cockpit.host().undo_calls.lock().unwrap().is_empty());
+
+        // 5. Host error keeps prior status intact and surfaces banner
+        *cockpit.host().approve_result.lock().unwrap() = Some(Err("bridge offline".to_string()));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("CONFIRM42".to_string()),
+        });
+        assert_eq!(
+            cockpit.host().approve_calls.lock().unwrap().as_slice(),
+            &[("card-delegated".to_string(), "win32-operator".to_string())]
+        );
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+        assert!(
+            cockpit
+                .state()
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("bridge offline"))
+        );
+
+        // 6. Host success updates status + custody hash + banner, then reversible undo delegation works
+        let mut executed = card.clone();
+        executed.status = ApprovalStatus::Executed {
+            custody_root_sha256: "abcdef1234567890".to_string(),
+            can_undo: true,
+        };
+        *cockpit.host().approve_result.lock().unwrap() = Some(Ok(executed.clone()));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("CONFIRM42".to_string()),
+        });
+        assert_eq!(cockpit.state().shell.approval_cards[0].status, executed.status);
+        assert!(
+            cockpit
+                .state()
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("abcdef123456"))
+        );
+
+        // 7. Undo blocked under ForensicCaseLock without calling host
+        cockpit.dispatch(GuapShellAction::ToggleForensicCaseLock(Some(ForensicCaseLock {
+            enabled: true,
+            case_id: "CASE-9".to_string(),
+            evidence_id: "EV-9".to_string(),
+            examiner: "analyst".to_string(),
+            bates_prefix: None,
+        })));
+        cockpit.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: card.card_id.clone(),
+        });
+        assert!(cockpit.host().undo_calls.lock().unwrap().is_empty());
+        assert_eq!(cockpit.state().shell.approval_cards[0].status, executed.status);
+
+        // 8. Undo error keeps Executed status, then Ok transitions to RolledBack
+        cockpit.dispatch(GuapShellAction::ToggleForensicCaseLock(None));
+        cockpit.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::AllowMutating));
+        *cockpit.host().undo_result.lock().unwrap() = Some(Err("snapshot missing".to_string()));
+        cockpit.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: card.card_id.clone(),
+        });
+        assert_eq!(
+            cockpit.host().undo_calls.lock().unwrap().as_slice(),
+            &[("card-delegated".to_string(), "win32-operator".to_string())]
+        );
+        assert_eq!(cockpit.state().shell.approval_cards[0].status, executed.status);
+        assert!(
+            cockpit
+                .state()
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("snapshot missing"))
+        );
+
+        let mut rolled = executed;
+        rolled.status = ApprovalStatus::RolledBack;
+        *cockpit.host().undo_result.lock().unwrap() = Some(Ok(rolled));
+        cockpit.dispatch(GuapShellAction::UndoExecutedCard { card_id: card.card_id });
+        assert_eq!(
+            cockpit.state().shell.approval_cards[0].status,
+            ApprovalStatus::RolledBack
+        );
+    }
+
+    #[test]
+    fn win32_cockpit_ignores_reapprove_on_executed_rolledback_and_rejected_cards() {
+        let mut cockpit = Win32CockpitWindow::new(DelegatingMockWin32Host::new(true), GuapShellMode::FlagshipAppliance);
+        let card = cockpit.stage_action("svc_restart", "{}").expect("staged");
+
+        let mut executed = card.clone();
+        executed.status = ApprovalStatus::Executed {
+            custody_root_sha256: "abcdef1234567890".to_string(),
+            can_undo: true,
+        };
+        *cockpit.host().approve_result.lock().unwrap() = Some(Ok(executed.clone()));
+        cockpit.dispatch(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("CONFIRM42".to_string()),
+        });
+        assert_eq!(cockpit.host().approve_calls.lock().unwrap().len(), 1);
+        cockpit.host().approve_calls.lock().unwrap().clear();
+
+        // Re-approving Executed card under DryRunOnly, ReadOnlyOnly, or AllowMutating must not mutate status or call host
+        for posture in [
+            UiPolicyPosture::DryRunOnly,
+            UiPolicyPosture::ReadOnlyOnly,
+            UiPolicyPosture::AllowMutating,
+        ] {
+            cockpit.dispatch(GuapShellAction::SetPolicyPosture(posture));
+            cockpit.dispatch(GuapShellAction::ApproveCard {
+                card_id: card.card_id.clone(),
+                typed_confirmation: Some("CONFIRM42".to_string()),
+            });
+            assert!(cockpit.host().approve_calls.lock().unwrap().is_empty());
+            assert_eq!(cockpit.state().shell.approval_cards[0].status, executed.status);
+            assert!(
+                cockpit
+                    .state()
+                    .shell
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("is not pending approval"))
+            );
+        }
+
+        // RolledBack and Rejected cards also refuse re-approval without calling host
+        for terminal in [ApprovalStatus::RolledBack, ApprovalStatus::Rejected] {
+            cockpit.state.shell.approval_cards[0].status = terminal.clone();
+            for posture in [UiPolicyPosture::DryRunOnly, UiPolicyPosture::AllowMutating] {
+                cockpit.dispatch(GuapShellAction::SetPolicyPosture(posture));
+                cockpit.dispatch(GuapShellAction::ApproveCard {
+                    card_id: card.card_id.clone(),
+                    typed_confirmation: Some("CONFIRM42".to_string()),
+                });
+                assert!(cockpit.host().approve_calls.lock().unwrap().is_empty());
+                assert_eq!(cockpit.state().shell.approval_cards[0].status, terminal);
+                assert!(
+                    cockpit
+                        .state()
+                        .shell
+                        .status_banner
+                        .as_deref()
+                        .is_some_and(|s| s.contains("is not pending approval"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win32_approval_card_banner_handles_non_ascii_custody_hash_safely() {
+        let mut cockpit =
+            Win32CockpitWindow::new(DelegatingMockWin32Host::new(false), GuapShellMode::FlagshipAppliance);
+        let card = cockpit.stage_action("svc_restart", "{}").expect("staged");
+
+        for can_undo in [true, false] {
+            let mut executed = card.clone();
+            executed.status = ApprovalStatus::Executed {
+                custody_root_sha256: "0123456789🦀abcdef".to_string(),
+                can_undo,
+            };
+            let direct_banner = approval_card_banner(&executed);
+            assert!(direct_banner.contains("0123456789🦀a"));
+
+            cockpit.state.shell.approval_cards[0].status = ApprovalStatus::Pending;
+            *cockpit.host().approve_result.lock().unwrap() = Some(Ok(executed));
+            cockpit.dispatch(GuapShellAction::ApproveCard {
+                card_id: card.card_id.clone(),
+                typed_confirmation: None,
+            });
+            assert!(
+                cockpit
+                    .state()
+                    .shell
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("0123456789🦀a"))
+            );
+        }
     }
 }

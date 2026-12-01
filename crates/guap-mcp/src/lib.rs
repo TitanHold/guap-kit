@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod rollback;
+pub mod schema;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -12,6 +13,7 @@ use guap_table::{
     TableSchema,
 };
 pub use rollback::{RollbackSnapshot, RollbackStore};
+pub use schema::validate_against_schema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -336,6 +338,17 @@ pub trait ActionCommand: Send + Sync {
     fn risk_level(&self) -> ActionRiskLevel;
     fn input_schema(&self) -> Value;
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError>;
+
+    fn supports_rollback(&self) -> bool {
+        false
+    }
+
+    fn rollback(&self, _snapshot: &RollbackSnapshot, _dry_run: bool) -> Result<Value, McpToolError> {
+        Err(McpToolError::ExecutionFailed(format!(
+            "action '{}' does not implement automated rollback",
+            self.command_id()
+        )))
+    }
 }
 
 pub struct McpServerRegistry {
@@ -582,14 +595,23 @@ impl McpServerRegistry {
         }
 
         if let Some(action) = self.actions.get(name) {
-            let dry_run = parse_optional_bool(&normalized_args, "dry_run")?;
-            if action.risk_level().is_mutating() {
-                self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
+            let is_mutating = action.risk_level().is_mutating();
+            if is_mutating && (self.gate.is_forensic_locked() || self.policy() == PolicyMode::ReadOnlyOnly) {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "SAFETY REFUSAL: tool '{name}' is mutating and blocked under ReadOnlyOnly/forensic_lock policy"
+                )));
             }
             if self.gate.is_forensic_locked() && !self.gate.protected_roots().is_empty() {
-                let write_paths = extract_write_target_paths(&normalized_args, action.risk_level().is_mutating());
+                let write_paths = extract_write_target_paths(&normalized_args, is_mutating);
                 self.gate.validate_write_paths(&write_paths)?;
             }
+            let dry_run = parse_optional_bool(&normalized_args, "dry_run")?;
+            if is_mutating {
+                self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
+            }
+            let mut augmented_schema = action.input_schema();
+            ensure_action_schema_properties(&mut augmented_schema, action.risk_level());
+            validate_against_schema(&augmented_schema, &normalized_args).map_err(JsonRpcError::from)?;
             let mut exec_args = normalized_args;
             if (dry_run || self.policy() != PolicyMode::AllowMutating)
                 && let Some(obj) = exec_args.as_object_mut()
@@ -600,6 +622,53 @@ impl McpServerRegistry {
         }
 
         Err(JsonRpcError::method_not_found(format!("unknown tool '{name}'")))
+    }
+
+    pub fn dispatch_rollback(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        if self.gate.is_forensic_locked() || self.policy() == PolicyMode::ReadOnlyOnly {
+            return Err(JsonRpcError::policy_denied(
+                "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly/forensic_lock policy",
+            ));
+        }
+        let Some(params_obj) = params.as_object() else {
+            return Err(JsonRpcError::invalid_params("guap/rollback requires a 'params' object"));
+        };
+        let Some(snapshot_val) = params_obj.get("snapshot") else {
+            return Err(JsonRpcError::invalid_params("guap/rollback requires 'params.snapshot'"));
+        };
+        let snapshot: RollbackSnapshot = serde_json::from_value(snapshot_val.clone())
+            .map_err(|e| JsonRpcError::invalid_params(format!("invalid rollback snapshot: {e}")))?;
+        if snapshot.action.trim().is_empty() {
+            return Err(JsonRpcError::invalid_params(
+                "rollback snapshot 'action' must not be empty",
+            ));
+        }
+        if !snapshot.restorable {
+            return Err(JsonRpcError::invalid_params(format!(
+                "rollback snapshot '{}' for action '{}' is marked non-restorable",
+                snapshot.snapshot_id, snapshot.action
+            )));
+        }
+        let dry_run = parse_optional_bool(params, "dry_run")?;
+        self.enforce_mutating_gate(&snapshot.action, params, dry_run)?;
+
+        if !self.gate.protected_roots().is_empty() {
+            let mut write_paths = Vec::new();
+            if !snapshot.target.trim().is_empty() {
+                write_paths.push(PathBuf::from(&snapshot.target));
+            }
+            collect_rollback_state_paths(&snapshot.before_state, &mut write_paths);
+            self.gate.validate_write_paths(&write_paths)?;
+        }
+
+        let Some(action) = self.actions.get(&snapshot.action) else {
+            return Err(JsonRpcError::method_not_found(format!(
+                "unknown rollback action '{}'",
+                snapshot.action
+            )));
+        };
+
+        action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)
     }
 
     fn enforce_mutating_gate(&self, tool_name: &str, args: &Value, dry_run: bool) -> Result<(), JsonRpcError> {
@@ -678,7 +747,10 @@ impl McpServerRegistry {
                 "result": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {
-                        "tools": {}
+                        "tools": {},
+                        "experimental": {
+                            "guapRollback": true
+                        }
                     },
                     "serverInfo": {
                         "name": self.server_name,
@@ -720,6 +792,29 @@ impl McpServerRegistry {
                                         "text": text
                                     }
                                 ],
+                                "isError": false
+                            }
+                        }))
+                    }
+                    Err(rpc_err) => Some(jsonrpc_error_response(id, rpc_err)),
+                }
+            }
+            "guap/rollback" => {
+                let params = obj.get("params").unwrap_or(&Value::Null);
+                match self.dispatch_rollback(params) {
+                    Ok(value) => {
+                        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": text
+                                    }
+                                ],
+                                "structuredContent": value,
                                 "isError": false
                             }
                         }))
@@ -842,6 +937,40 @@ fn collect_path_values(value: Option<&Value>, out: &mut Vec<PathBuf>) {
                 {
                     out.push(PathBuf::from(s));
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_rollback_state_paths(value: &Value, out: &mut Vec<PathBuf>) {
+    const ROLLBACK_PATH_KEYS: &[&str] = &[
+        "output",
+        "output_path",
+        "output_dir",
+        "export_path",
+        "custody_dir",
+        "dest",
+        "destination",
+        "target_path",
+        "out",
+        "out_dir",
+        "path",
+        "file_path",
+        "lnk_path",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if ROLLBACK_PATH_KEYS.contains(&k.as_str()) {
+                    collect_path_values(Some(v), out);
+                }
+                collect_rollback_state_paths(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_rollback_state_paths(item, out);
             }
         }
         _ => {}

@@ -108,6 +108,14 @@ impl RollbackStore {
         fs::create_dir_all(&dir)
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating rollback store directory: {e}")))?;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                McpToolError::ExecutionFailed(format!("failed setting rollback store directory permissions: {e}"))
+            })?;
+        }
+
         let mut loaded = BTreeMap::new();
         let read_dir = fs::read_dir(&dir)
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed reading rollback store directory: {e}")))?;
@@ -280,7 +288,14 @@ fn write_file_atomic(dir: &Path, dst: &Path, snapshot_id: &str, bytes: &[u8]) ->
     let tmp_path = dir.join(format!(".{snapshot_id}.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -431,5 +446,35 @@ mod tests {
         // Remove deletes on-disk JSON receipt too
         assert!(reloaded.remove(&id).unwrap().is_some());
         assert!(!file_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_store_with_dir_enforces_0700_and_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let new_dir = tmp.path().join("rb_new");
+        let store = RollbackStore::with_dir(&new_dir).unwrap();
+        let mode = fs::metadata(&new_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let snap = RollbackSnapshot::new("set_value", "tgt", json!({ "k": "v" }), "restore", true);
+        let id = snap.snapshot_id.clone();
+        store.record(snap).unwrap();
+        let file_mode = fs::metadata(new_dir.join(format!("{id}.rollback.json")))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        // Pre-existing directory with permissive 0o755 gets tightened to 0o700
+        let existing_dir = tmp.path().join("rb_existing");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _store2 = RollbackStore::with_dir(&existing_dir).unwrap();
+        let tightened = fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(tightened, 0o700);
     }
 }

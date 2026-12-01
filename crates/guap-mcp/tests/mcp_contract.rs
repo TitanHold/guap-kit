@@ -678,3 +678,318 @@ fn policy_mode_from_flags_and_rollback_store_contract() {
     let saved = store.record(snap.clone()).unwrap();
     assert_eq!(store.get(&saved.snapshot_id).unwrap(), Some(snap));
 }
+
+struct StrictRollableAction;
+
+impl ActionCommand for StrictRollableAction {
+    fn command_id(&self) -> &'static str {
+        "strict_svc_toggle"
+    }
+
+    fn description(&self) -> &'static str {
+        "Strict-schema reversible service toggle"
+    }
+
+    fn risk_level(&self) -> ActionRiskLevel {
+        ActionRiskLevel::Mutating
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "service": { "type": "string", "minLength": 1 },
+                "enabled": { "type": "boolean" }
+            },
+            "required": ["service"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        Ok(json!({
+            "service": args["service"],
+            "enabled": args.get("enabled").cloned().unwrap_or(json!(true)),
+            "dry_run": dry_run
+        }))
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        Ok(json!({
+            "rolled_back": !dry_run,
+            "dry_run": dry_run,
+            "snapshot_id": snapshot.snapshot_id,
+            "target": snapshot.target,
+            "before_state": snapshot.before_state,
+        }))
+    }
+}
+
+#[test]
+fn action_dispatch_validates_augmented_schema_with_32003_precedence() {
+    let mut reg = McpServerRegistry::new(PolicyMode::ReadOnlyOnly);
+    reg.register_action(Arc::new(EchoReadOnlyAction));
+    reg.register_action(Arc::new(StrictRollableAction));
+
+    // ReadOnlyOnly returns -32003 BEFORE -32602 even when dry_run is malformed or required fields are missing
+    let ro_bad_dry = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": { "dry_run": "bad" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(ro_bad_dry["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // forensic_lock also returns -32003 before -32602
+    let mut locked_reg = McpServerRegistry::new_forensic_locked(Vec::new());
+    locked_reg.register_action(Arc::new(StrictRollableAction));
+    let locked_bad = locked_reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": { "dry_run": "bad", "unknown": 1 }
+            }
+        }))
+        .unwrap();
+    assert_eq!(locked_bad["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // DryRunOnly + dry_run: false + missing required fields -> -32003 before schema check
+    reg.set_policy(PolicyMode::DryRunOnly);
+    let dry_only_live_invalid = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_live_invalid["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // DryRunOnly + dry_run: true + missing required / unknown field -> -32602
+    let dry_only_preview_invalid = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": { "dry_run": true, "extra": 123 }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_preview_invalid["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
+    // AllowMutating + dry_run + confirm_destructive pass additionalProperties: false via augmented schema
+    reg.set_policy(PolicyMode::AllowMutating);
+    let valid_live = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": {
+                    "service": "Spooler",
+                    "enabled": null,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(valid_live["result"]["isError"], false);
+
+    // Unknown extra key still rejected with -32602 even when confirm_destructive=true
+    let extra_key = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": {
+                    "service": "Spooler",
+                    "dry_run": false,
+                    "confirm_destructive": true,
+                    "bogus": "nope"
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(extra_key["error"]["code"], JsonRpcError::INVALID_PARAMS);
+}
+
+#[test]
+fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
+    let mut reg = build_registry(PolicyMode::ReadOnlyOnly);
+    let rollable = Arc::new(StrictRollableAction);
+    assert!(rollable.supports_rollback());
+    assert!(!EchoReadOnlyAction.supports_rollback());
+    reg.register_action(rollable);
+
+    // initialize advertises experimental.guapRollback = true
+    let init = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "initialize",
+            "params": {}
+        }))
+        .unwrap();
+    assert_eq!(init["result"]["capabilities"]["experimental"]["guapRollback"], true);
+
+    let restorable_snap = RollbackSnapshot::new(
+        "strict_svc_toggle",
+        "Spooler",
+        json!({ "enabled": false }),
+        "Restore Spooler enabled=false",
+        true,
+    )
+    .with_snapshot_id("rb-test-001");
+
+    // 1. ReadOnlyOnly blocks guap/rollback with -32003 even on malformed snapshot / bad dry_run
+    let ro_denied = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "guap/rollback",
+            "params": { "snapshot": "malformed", "dry_run": "bad" }
+        }))
+        .unwrap();
+    assert_eq!(ro_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // forensic_lock also blocks guap/rollback with -32003
+    let mut locked = McpServerRegistry::new_forensic_locked(Vec::new());
+    locked.register_action(Arc::new(StrictRollableAction));
+    let lock_denied = locked
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(lock_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // 2. DryRunOnly checks params, rejects missing/non-restorable snapshot (-32602), permits dry_run=true, blocks live (-32003)
+    reg.set_policy(PolicyMode::DryRunOnly);
+    let missing_snap = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "guap/rollback",
+            "params": {}
+        }))
+        .unwrap();
+    assert_eq!(missing_snap["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
+    let non_restorable = RollbackSnapshot::non_restorable("strict_svc_toggle", "Spooler", json!({}), "irreversible");
+    let non_rest_err = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "guap/rollback",
+            "params": { "snapshot": non_restorable, "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(non_rest_err["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
+    let dry_denied = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 205,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": false }
+        }))
+        .unwrap();
+    assert_eq!(dry_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    let dry_ok = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 206,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(dry_ok["result"]["isError"], false);
+    assert_eq!(dry_ok["result"]["structuredContent"]["dry_run"], true);
+    assert_eq!(dry_ok["result"]["structuredContent"]["rolled_back"], false);
+    let text_val: Value = serde_json::from_str(dry_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_val, dry_ok["result"]["structuredContent"]);
+
+    // 3. AllowMutating requires confirm_destructive=true unless dry_run=true (even for ReadOnly action!)
+    reg.set_policy(PolicyMode::AllowMutating);
+    let ro_action_snap = RollbackSnapshot::new("inspect_status", "disk0", json!({}), "hint", true);
+    let ro_needs_confirm = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 207,
+            "method": "guap/rollback",
+            "params": { "snapshot": ro_action_snap }
+        }))
+        .unwrap();
+    assert_eq!(ro_needs_confirm["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Default ActionCommand::rollback returns ExecutionFailed -> -32603 when confirmed
+    let default_unimpl = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 208,
+            "method": "guap/rollback",
+            "params": { "snapshot": ro_action_snap, "confirm_destructive": true }
+        }))
+        .unwrap();
+    assert_eq!(default_unimpl["error"]["code"], JsonRpcError::INTERNAL_ERROR);
+
+    // Unknown action returns -32601
+    let unknown_snap = RollbackSnapshot::new("no_such_tool", "x", json!({}), "hint", true);
+    let unknown_err = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 209,
+            "method": "guap/rollback",
+            "params": { "snapshot": unknown_snap, "confirm_destructive": true }
+        }))
+        .unwrap();
+    assert_eq!(unknown_err["error"]["code"], JsonRpcError::METHOD_NOT_FOUND);
+
+    // Non-bool confirm_destructive returns -32602
+    let bad_confirm = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 210,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "confirm_destructive": "yes" }
+        }))
+        .unwrap();
+    assert_eq!(bad_confirm["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
+    // Confirmed live rollback executes and returns structuredContent
+    let live_ok = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 211,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": false, "confirm_destructive": true }
+        }))
+        .unwrap();
+    assert_eq!(live_ok["result"]["isError"], false);
+    assert_eq!(live_ok["result"]["structuredContent"]["rolled_back"], true);
+    assert_eq!(live_ok["result"]["structuredContent"]["snapshot_id"], "rb-test-001");
+}

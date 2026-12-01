@@ -253,6 +253,14 @@ pub trait SuiteWorkbenchHost: Send + Sync {
     fn build_cli_preview(&self, tool_id: &str, query: &GuapQuery, target: &TargetEnvironment) -> String;
     fn parse_cli_into_state(&mut self, raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String>;
     fn stage_mutating_action(&self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String>;
+
+    fn approve_mutating_card(&self, _card_id: &str, _actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+        None
+    }
+
+    fn undo_executed_card(&self, _card_id: &str, _actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+        None
+    }
 }
 
 /// Headless 5-zone shell state machine shared by `guap-gui-win32` and `guap-gui-iced`.
@@ -453,6 +461,14 @@ impl GuapShellState {
             return;
         };
 
+        if !matches!(
+            card.status,
+            ApprovalStatus::Pending | ApprovalStatus::RefusedReadOnlyLock
+        ) {
+            self.status_banner = Some(format!("Approval Card '{card_id}' is not pending approval"));
+            return;
+        }
+
         if !effective.is_mutating_allowed() {
             card.status = ApprovalStatus::RefusedReadOnlyLock;
             self.status_banner = Some(
@@ -491,6 +507,13 @@ impl GuapShellState {
     }
 
     fn handle_undo_card(&mut self, card_id: &str) {
+        if !self.effective_policy().is_mutating_allowed() {
+            self.status_banner = Some(
+                "-32003 SAFETY REFUSAL: Rollback blocked while ReadOnlyOnly or DryRunOnly posture is active"
+                    .to_string(),
+            );
+            return;
+        }
         let Some(card) = self.approval_cards.iter_mut().find(|c| c.card_id == card_id) else {
             return;
         };
@@ -914,5 +937,129 @@ mod tests {
             card.rollback,
             RollbackContract::IrreversibleConfirmToken { ref required_token } if required_token == "bootloader"
         ));
+        assert!(host.approve_mutating_card(&card.card_id, "test").is_none());
+        assert!(host.undo_executed_card(&card.card_id, "test").is_none());
+    }
+
+    #[test]
+    fn undo_executed_card_refuses_under_readonly_and_dry_run_without_clobbering_status() {
+        let mut state = GuapShellState::new(GuapShellMode::FlagshipAppliance, "guap", UiPolicyPosture::AllowMutating);
+        state.approval_cards = sample_cards();
+        state.dispatch(GuapShellAction::ApproveCard {
+            card_id: "card-rev".to_string(),
+            typed_confirmation: None,
+        });
+        assert!(matches!(
+            state.approval_cards[0].status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ));
+
+        // DryRunOnly blocks undo and preserves Executed { can_undo: true }
+        state.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::DryRunOnly));
+        state.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: "card-rev".to_string(),
+        });
+        assert!(matches!(
+            state.approval_cards[0].status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ));
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("-32003 SAFETY REFUSAL"))
+        );
+
+        // ForensicCaseLock blocks undo and preserves Executed { can_undo: true }
+        state.dispatch(GuapShellAction::SetPolicyPosture(UiPolicyPosture::AllowMutating));
+        state.dispatch(GuapShellAction::ToggleForensicCaseLock(Some(ForensicCaseLock {
+            enabled: true,
+            case_id: "CASE-1".to_string(),
+            evidence_id: "EV-1".to_string(),
+            examiner: "analyst".to_string(),
+            bates_prefix: None,
+        })));
+        state.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: "card-rev".to_string(),
+        });
+        assert!(matches!(
+            state.approval_cards[0].status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ));
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("-32003 SAFETY REFUSAL"))
+        );
+    }
+
+    #[test]
+    fn reapproving_executed_rolledback_or_rejected_card_preserves_status() {
+        let mut state = GuapShellState::new(GuapShellMode::FlagshipAppliance, "guap", UiPolicyPosture::AllowMutating);
+        state.approval_cards = sample_cards();
+
+        // Execute reversible card
+        state.dispatch(GuapShellAction::ApproveCard {
+            card_id: "card-rev".to_string(),
+            typed_confirmation: None,
+        });
+        let executed_status = state.approval_cards[0].status.clone();
+        assert!(matches!(
+            executed_status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ));
+
+        // Re-approving Executed card under DryRunOnly, ReadOnlyOnly, and AllowMutating must not clobber status
+        for posture in [
+            UiPolicyPosture::DryRunOnly,
+            UiPolicyPosture::ReadOnlyOnly,
+            UiPolicyPosture::AllowMutating,
+        ] {
+            state.dispatch(GuapShellAction::SetPolicyPosture(posture));
+            state.dispatch(GuapShellAction::ApproveCard {
+                card_id: "card-rev".to_string(),
+                typed_confirmation: None,
+            });
+            assert_eq!(state.approval_cards[0].status, executed_status);
+            assert!(
+                state
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("is not pending approval"))
+            );
+        }
+
+        // RolledBack and Rejected cards must also reject re-approval without mutating status
+        state.dispatch(GuapShellAction::UndoExecutedCard {
+            card_id: "card-rev".to_string(),
+        });
+        assert_eq!(state.approval_cards[0].status, ApprovalStatus::RolledBack);
+
+        state.approval_cards[1].status = ApprovalStatus::Rejected;
+        for (card_id, expected) in [
+            ("card-rev", ApprovalStatus::RolledBack),
+            ("card-irrev", ApprovalStatus::Rejected),
+        ] {
+            for posture in [UiPolicyPosture::DryRunOnly, UiPolicyPosture::AllowMutating] {
+                state.dispatch(GuapShellAction::SetPolicyPosture(posture));
+                state.dispatch(GuapShellAction::ApproveCard {
+                    card_id: card_id.to_string(),
+                    typed_confirmation: Some("bootloader".to_string()),
+                });
+                let card = state
+                    .approval_cards
+                    .iter()
+                    .find(|c| c.card_id == card_id)
+                    .expect("card present");
+                assert_eq!(card.status, expected);
+                assert!(
+                    state
+                        .status_banner
+                        .as_deref()
+                        .is_some_and(|s| s.contains("is not pending approval"))
+                );
+            }
+        }
     }
 }

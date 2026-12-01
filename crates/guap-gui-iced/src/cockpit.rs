@@ -325,6 +325,15 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                         self.state.status_banner = Some(format!("CLI parse error: {err}"));
                     }
                 },
+                GuapShellAction::ApproveCard {
+                    card_id,
+                    typed_confirmation,
+                } => {
+                    self.handle_approve_card_action(card_id, typed_confirmation);
+                }
+                GuapShellAction::UndoExecutedCard { card_id } => {
+                    self.handle_undo_card_action(card_id);
+                }
                 other => self.state.dispatch(other),
             },
             CockpitMessage::QueryInputChanged(expr) => {
@@ -398,6 +407,100 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
             }
         }
         Task::none()
+    }
+
+    fn handle_approve_card_action(&mut self, card_id: String, typed_confirmation: Option<String>) {
+        let Some(idx) = self.state.approval_cards.iter().position(|c| c.card_id == card_id) else {
+            self.state.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        };
+
+        if !matches!(
+            self.state.approval_cards[idx].status,
+            ApprovalStatus::Pending | ApprovalStatus::RefusedReadOnlyLock
+        ) {
+            self.state.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        }
+
+        if !self.state.effective_policy().is_mutating_allowed() {
+            self.state.dispatch(GuapShellAction::ApproveCard {
+                card_id,
+                typed_confirmation,
+            });
+            return;
+        }
+
+        if let RollbackContract::IrreversibleConfirmToken { required_token } = &self.state.approval_cards[idx].rollback
+        {
+            let provided = typed_confirmation.as_deref().unwrap_or_default().trim();
+            if provided != required_token {
+                self.state.dispatch(GuapShellAction::ApproveCard {
+                    card_id,
+                    typed_confirmation,
+                });
+                return;
+            }
+        }
+
+        match self.host.approve_mutating_card(&card_id, "iced-operator") {
+            Some(Ok(updated)) => {
+                if matches!(updated.status, ApprovalStatus::Executed { .. }) {
+                    self.typed_tokens.remove(&card_id);
+                }
+                self.state.status_banner = Some(approval_card_banner(&updated));
+                self.state.approval_cards[idx] = updated;
+            }
+            Some(Err(err)) => {
+                self.state.status_banner = Some(format!("Approval execution failed for {card_id}: {err}"));
+            }
+            None => {
+                self.state.dispatch(GuapShellAction::ApproveCard {
+                    card_id: card_id.clone(),
+                    typed_confirmation,
+                });
+                if matches!(self.state.approval_cards[idx].status, ApprovalStatus::Executed { .. }) {
+                    self.typed_tokens.remove(&card_id);
+                }
+            }
+        }
+    }
+
+    fn handle_undo_card_action(&mut self, card_id: String) {
+        if !self.state.effective_policy().is_mutating_allowed() {
+            self.state.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        }
+        let Some(idx) = self.state.approval_cards.iter().position(|c| c.card_id == card_id) else {
+            self.state.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        };
+        if !matches!(
+            self.state.approval_cards[idx].status,
+            ApprovalStatus::Executed { can_undo: true, .. }
+        ) {
+            self.state.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            return;
+        }
+
+        match self.host.undo_executed_card(&card_id, "iced-operator") {
+            Some(Ok(updated)) => {
+                self.state.status_banner = Some(undo_card_banner(&updated));
+                self.state.approval_cards[idx] = updated;
+            }
+            Some(Err(err)) => {
+                self.state.status_banner = Some(format!("Rollback failed for {card_id}: {err}"));
+            }
+            None => {
+                self.state.dispatch(GuapShellAction::UndoExecutedCard { card_id });
+            }
+        }
     }
 
     fn handle_export(&mut self, fmt: ExportFormat) {
@@ -929,7 +1032,11 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
 
                 let card_id = card.card_id.clone();
                 let current_token = self.typed_tokens.get(&card_id).cloned().unwrap_or_default();
-                if let RollbackContract::IrreversibleConfirmToken { required_token } = &card.rollback {
+                let is_approvable = matches!(
+                    card.status,
+                    ApprovalStatus::Pending | ApprovalStatus::RefusedReadOnlyLock
+                );
+                if is_approvable && let RollbackContract::IrreversibleConfirmToken { required_token } = &card.rollback {
                     let id_clone = card_id.clone();
                     card_col = card_col.push(
                         text_input(&format!("Type '{required_token}' to confirm"), &current_token)
@@ -941,24 +1048,29 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                     );
                 }
 
-                let mut btn_row = row![
-                    button(text("Approve").size(11))
-                        .on_press(CockpitMessage::Action(GuapShellAction::ApproveCard {
-                            card_id: card_id.clone(),
-                            typed_confirmation: (!current_token.is_empty()).then_some(current_token),
-                        }))
-                        .style(button::primary),
-                ]
-                .spacing(6);
+                let can_undo = matches!(card.status, ApprovalStatus::Executed { can_undo: true, .. });
+                let mut btn_row = row![].spacing(6);
+                if is_approvable {
+                    btn_row = btn_row.push(
+                        button(text("Approve").size(11))
+                            .on_press(CockpitMessage::Action(GuapShellAction::ApproveCard {
+                                card_id: card_id.clone(),
+                                typed_confirmation: (!current_token.is_empty()).then_some(current_token),
+                            }))
+                            .style(button::primary),
+                    );
+                }
 
-                if matches!(card.status, ApprovalStatus::Executed { can_undo: true, .. }) {
+                if can_undo {
                     btn_row = btn_row.push(
                         button(text("1-Click Undo").size(11))
                             .on_press(CockpitMessage::Action(GuapShellAction::UndoExecutedCard { card_id }))
                             .style(button::secondary),
                     );
                 }
-                card_col = card_col.push(btn_row);
+                if is_approvable || can_undo {
+                    card_col = card_col.push(btn_row);
+                }
                 cards_col = cards_col.push(container(card_col).padding(8).style(container::bordered_box));
             }
         }
@@ -1207,6 +1319,44 @@ fn is_inside_root(target: &Path, root: &Path) -> bool {
             .unwrap_or_else(|| target.to_path_buf())
     });
     canon_target.starts_with(&canon_root)
+}
+
+fn approval_card_banner(card: &ApprovalCardViewModel) -> String {
+    match &card.status {
+        ApprovalStatus::Executed {
+            custody_root_sha256,
+            can_undo: true,
+        } => {
+            let short: String = custody_root_sha256.chars().take(12).collect();
+            format!(
+                "Executed reversible card {} (1-Click Undo ready, custody {short})",
+                card.card_id
+            )
+        }
+        ApprovalStatus::Executed {
+            custody_root_sha256,
+            can_undo: false,
+        } => {
+            let short: String = custody_root_sha256.chars().take(12).collect();
+            format!("Executed irreversible card {} (custody {short})", card.card_id)
+        }
+        ApprovalStatus::RefusedReadOnlyLock => {
+            "-32003 SAFETY REFUSAL: Approval blocked while ReadOnlyOnly or DryRunOnly posture is active".to_string()
+        }
+        ApprovalStatus::RolledBack => format!("Rolled back card {} via CustodyManifest", card.card_id),
+        ApprovalStatus::Pending => format!("Approval Card {} remains pending", card.card_id),
+        ApprovalStatus::Rejected => format!("Approval Card {} rejected", card.card_id),
+    }
+}
+
+fn undo_card_banner(card: &ApprovalCardViewModel) -> String {
+    match &card.status {
+        ApprovalStatus::RolledBack => format!("Rolled back card {} via CustodyManifest", card.card_id),
+        ApprovalStatus::RefusedReadOnlyLock => {
+            "-32003 SAFETY REFUSAL: Rollback blocked while ReadOnlyOnly or DryRunOnly posture is active".to_string()
+        }
+        _ => format!("Updated card {} rollback status", card.card_id),
+    }
 }
 
 fn tab_button(label: &str, tab: InspectorTab, active: InspectorTab) -> Element<'static, CockpitMessage> {
@@ -1491,5 +1641,284 @@ mod tests {
         assert_eq!(app.state().selected_suite, "fs2rust");
         assert_eq!(app.state().selected_tool, "hash_file");
         assert!(app.state().query_text.contains("path contains"));
+    }
+
+    struct DelegatingMockIcedHost {
+        approve_calls: std::sync::Mutex<Vec<(String, String)>>,
+        undo_calls: std::sync::Mutex<Vec<(String, String)>>,
+        approve_result: std::sync::Mutex<Option<Result<ApprovalCardViewModel, String>>>,
+        undo_result: std::sync::Mutex<Option<Result<ApprovalCardViewModel, String>>>,
+    }
+
+    impl DelegatingMockIcedHost {
+        fn new() -> Self {
+            Self {
+                approve_calls: std::sync::Mutex::new(Vec::new()),
+                undo_calls: std::sync::Mutex::new(Vec::new()),
+                approve_result: std::sync::Mutex::new(None),
+                undo_result: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl SuiteWorkbenchHost for DelegatingMockIcedHost {
+        fn suite_id(&self) -> &'static str {
+            "fs2rust"
+        }
+
+        fn display_title(&self) -> &'static str {
+            "fs2rust"
+        }
+
+        fn default_posture(&self) -> UiPolicyPosture {
+            UiPolicyPosture::AllowMutating
+        }
+
+        fn domain_tree(&self) -> Vec<DomainCategoryNode> {
+            Vec::new()
+        }
+
+        fn execute_readonly_table(
+            &self,
+            _tool_id: &str,
+            _query: &GuapQuery,
+            _target: &TargetEnvironment,
+        ) -> Result<TableSnapshot, String> {
+            Err("unused".to_string())
+        }
+
+        fn build_cli_preview(&self, tool_id: &str, _query: &GuapQuery, _target: &TargetEnvironment) -> String {
+            format!("fs2rust {tool_id}")
+        }
+
+        fn parse_cli_into_state(&mut self, _raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
+            Err("unused".to_string())
+        }
+
+        fn stage_mutating_action(&self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String> {
+            Ok(ApprovalCardViewModel {
+                card_id: "iced-delegated".to_string(),
+                suite: "fs2rust".to_string(),
+                tool_name: tool_id.to_string(),
+                cli_preview: format!("fs2rust {tool_id}"),
+                json_rpc_args: args_json.to_string(),
+                dry_run_diff_summary: vec!["preview".to_string()],
+                validation_warnings: Vec::new(),
+                rollback: RollbackContract::IrreversibleConfirmToken {
+                    required_token: "TOKEN99".to_string(),
+                },
+                status: ApprovalStatus::Pending,
+            })
+        }
+
+        fn approve_mutating_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+            self.approve_calls
+                .lock()
+                .unwrap()
+                .push((card_id.to_string(), actor.to_string()));
+            self.approve_result.lock().unwrap().clone()
+        }
+
+        fn undo_executed_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+            self.undo_calls
+                .lock()
+                .unwrap()
+                .push((card_id.to_string(), actor.to_string()));
+            self.undo_result.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn iced_cockpit_enforces_preconditions_token_cleanup_and_host_delegation() {
+        let mut app = IcedCockpitApp::new(DelegatingMockIcedHost::new(), GuapShellMode::FlagshipAppliance);
+        let card = app.stage_action("ads_delete", "{}").expect("staged");
+
+        // Record typed token in app state
+        let _ = app.update(CockpitMessage::ConfirmTokenChanged {
+            card_id: card.card_id.clone(),
+            token: "WRONG".to_string(),
+        });
+
+        // 1. Forensic lock blocks approval without calling host & keeps typed token
+        let _ = app.update(CockpitMessage::ToggleForensicSample);
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("TOKEN99".to_string()),
+        }));
+        assert!(app.host().approve_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            app.state().approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+        assert_eq!(app.typed_tokens.get(&card.card_id).map(String::as_str), Some("WRONG"));
+
+        // 2. Release lock, arm AllowMutating, wrong token never calls host & preserves RefusedReadOnlyLock + typed token
+        let _ = app.update(CockpitMessage::ToggleForensicSample);
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::SetPolicyPosture(
+            UiPolicyPosture::AllowMutating,
+        )));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("WRONG".to_string()),
+        }));
+        assert!(app.host().approve_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            app.state().approval_cards[0].status,
+            ApprovalStatus::RefusedReadOnlyLock
+        );
+        assert!(
+            app.state()
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("Confirmation mismatch"))
+        );
+        assert_eq!(app.typed_tokens.get(&card.card_id).map(String::as_str), Some("WRONG"));
+
+        // 3. Host error keeps prior status & typed token
+        let _ = app.update(CockpitMessage::ConfirmTokenChanged {
+            card_id: card.card_id.clone(),
+            token: "TOKEN99".to_string(),
+        });
+        *app.host().approve_result.lock().unwrap() = Some(Err("timeout".to_string()));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("TOKEN99".to_string()),
+        }));
+        assert_eq!(
+            app.host().approve_calls.lock().unwrap().as_slice(),
+            &[("iced-delegated".to_string(), "iced-operator".to_string())]
+        );
+        assert_eq!(app.typed_tokens.get(&card.card_id).map(String::as_str), Some("TOKEN99"));
+
+        // 4. Host success transitions to Executed and removes typed_tokens entry
+        let mut executed = card.clone();
+        executed.status = ApprovalStatus::Executed {
+            custody_root_sha256: "fedcba9876543210".to_string(),
+            can_undo: true,
+        };
+        *app.host().approve_result.lock().unwrap() = Some(Ok(executed.clone()));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("TOKEN99".to_string()),
+        }));
+        assert_eq!(app.state().approval_cards[0].status, executed.status);
+        assert!(!app.typed_tokens.contains_key(&card.card_id));
+
+        // 5. Undo blocked under DryRunOnly without calling host
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::SetPolicyPosture(
+            UiPolicyPosture::DryRunOnly,
+        )));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::UndoExecutedCard {
+            card_id: card.card_id.clone(),
+        }));
+        assert!(app.host().undo_calls.lock().unwrap().is_empty());
+        assert_eq!(app.state().approval_cards[0].status, executed.status);
+
+        // 6. Undo under AllowMutating calls host with iced-operator and updates on Ok
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::SetPolicyPosture(
+            UiPolicyPosture::AllowMutating,
+        )));
+        let mut rolled = executed;
+        rolled.status = ApprovalStatus::RolledBack;
+        *app.host().undo_result.lock().unwrap() = Some(Ok(rolled));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::UndoExecutedCard {
+            card_id: card.card_id,
+        }));
+        assert_eq!(
+            app.host().undo_calls.lock().unwrap().as_slice(),
+            &[("iced-delegated".to_string(), "iced-operator".to_string())]
+        );
+        assert_eq!(app.state().approval_cards[0].status, ApprovalStatus::RolledBack);
+    }
+
+    #[test]
+    fn iced_cockpit_ignores_reapprove_on_executed_rolledback_and_rejected_cards() {
+        let mut app = IcedCockpitApp::new(DelegatingMockIcedHost::new(), GuapShellMode::FlagshipAppliance);
+        let card = app.stage_action("ads_delete", "{}").expect("staged");
+
+        let mut executed = card.clone();
+        executed.status = ApprovalStatus::Executed {
+            custody_root_sha256: "fedcba9876543210".to_string(),
+            can_undo: true,
+        };
+        *app.host().approve_result.lock().unwrap() = Some(Ok(executed.clone()));
+        let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+            card_id: card.card_id.clone(),
+            typed_confirmation: Some("TOKEN99".to_string()),
+        }));
+        assert_eq!(app.host().approve_calls.lock().unwrap().len(), 1);
+        app.host().approve_calls.lock().unwrap().clear();
+
+        // Re-approving Executed card under DryRunOnly, ReadOnlyOnly, or AllowMutating must not mutate status or call host
+        for posture in [
+            UiPolicyPosture::DryRunOnly,
+            UiPolicyPosture::ReadOnlyOnly,
+            UiPolicyPosture::AllowMutating,
+        ] {
+            let _ = app.update(CockpitMessage::Action(GuapShellAction::SetPolicyPosture(posture)));
+            let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+                card_id: card.card_id.clone(),
+                typed_confirmation: Some("TOKEN99".to_string()),
+            }));
+            assert!(app.host().approve_calls.lock().unwrap().is_empty());
+            assert_eq!(app.state().approval_cards[0].status, executed.status);
+            assert!(
+                app.state()
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("is not pending approval"))
+            );
+        }
+        let _ = app.view();
+
+        // RolledBack and Rejected cards also refuse re-approval without calling host and render cleanly
+        for terminal in [ApprovalStatus::RolledBack, ApprovalStatus::Rejected] {
+            app.state.approval_cards[0].status = terminal.clone();
+            for posture in [UiPolicyPosture::DryRunOnly, UiPolicyPosture::AllowMutating] {
+                let _ = app.update(CockpitMessage::Action(GuapShellAction::SetPolicyPosture(posture)));
+                let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+                    card_id: card.card_id.clone(),
+                    typed_confirmation: Some("TOKEN99".to_string()),
+                }));
+                assert!(app.host().approve_calls.lock().unwrap().is_empty());
+                assert_eq!(app.state().approval_cards[0].status, terminal);
+                assert!(
+                    app.state()
+                        .status_banner
+                        .as_deref()
+                        .is_some_and(|s| s.contains("is not pending approval"))
+                );
+            }
+            let _ = app.view();
+        }
+    }
+
+    #[test]
+    fn iced_approval_card_banner_handles_non_ascii_custody_hash_safely() {
+        let mut app = IcedCockpitApp::new(DelegatingMockIcedHost::new(), GuapShellMode::FlagshipAppliance);
+        let card = app.stage_action("ads_delete", "{}").expect("staged");
+
+        for can_undo in [true, false] {
+            let mut executed = card.clone();
+            executed.status = ApprovalStatus::Executed {
+                custody_root_sha256: "0123456789🦀abcdef".to_string(),
+                can_undo,
+            };
+            let direct_banner = approval_card_banner(&executed);
+            assert!(direct_banner.contains("0123456789🦀a"));
+
+            app.state.approval_cards[0].status = ApprovalStatus::Pending;
+            *app.host().approve_result.lock().unwrap() = Some(Ok(executed));
+            let _ = app.update(CockpitMessage::Action(GuapShellAction::ApproveCard {
+                card_id: card.card_id.clone(),
+                typed_confirmation: Some("TOKEN99".to_string()),
+            }));
+            assert!(
+                app.state()
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("0123456789🦀a"))
+            );
+        }
     }
 }
