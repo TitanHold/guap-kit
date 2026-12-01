@@ -480,62 +480,6 @@ impl McpServerRegistry {
         for (name, provider) in &self.tables {
             let schema = provider.schema();
             let read_only = provider.is_read_only();
-            let col_ids: Vec<Value> = schema.columns.iter().map(|c| Value::String(c.id.clone())).collect();
-            let mut properties = Map::new();
-            properties.insert(
-                "filter".to_string(),
-                json!({
-                    "description": "Filter expression string (GuapQuery syntax) or structured FilterExpr object",
-                }),
-            );
-            properties.insert(
-                "sort".to_string(),
-                json!({
-                    "type": "array",
-                    "description": "Sort clauses as [{ column, direction }]",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "column": { "type": "string", "enum": col_ids },
-                            "direction": { "type": "string", "enum": ["asc", "desc"] }
-                        },
-                        "required": ["column"]
-                    }
-                }),
-            );
-            properties.insert(
-                "columns".to_string(),
-                json!({
-                    "type": "array",
-                    "description": "Optional projected column IDs",
-                    "items": { "type": "string", "enum": col_ids }
-                }),
-            );
-            properties.insert(
-                "offset".to_string(),
-                json!({
-                    "type": "integer",
-                    "minimum": 0,
-                    "default": 0
-                }),
-            );
-            properties.insert(
-                "limit".to_string(),
-                json!({
-                    "type": "integer",
-                    "minimum": 1
-                }),
-            );
-            if !read_only {
-                properties.insert(
-                    "confirm_destructive".to_string(),
-                    json!({
-                        "type": "boolean",
-                        "description": "Must be true to permit mutating or destructive execution",
-                        "default": false
-                    }),
-                );
-            }
             tools.push(json!({
                 "name": name,
                 "description": provider.description(),
@@ -543,11 +487,7 @@ impl McpServerRegistry {
                     "readOnlyHint": read_only,
                     "destructiveHint": !read_only,
                 },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": Value::Object(properties),
-                    "additionalProperties": false
-                }
+                "inputSchema": table_input_schema(&schema, read_only),
             }));
         }
 
@@ -589,6 +529,8 @@ impl McpServerRegistry {
                 self.gate.validate_write_paths(&write_paths)?;
             }
             let schema = provider.schema();
+            let input_schema = table_input_schema(&schema, provider.is_read_only());
+            validate_against_schema(&input_schema, &normalized_args).map_err(JsonRpcError::from)?;
             let query = parse_table_query(&schema, &normalized_args)?;
             let data = provider.query(&query).map_err(McpToolError::from)?;
             return Ok(serialize_table_data(&data));
@@ -1091,6 +1033,70 @@ fn ensure_action_schema_properties(schema: &mut Value, risk: ActionRiskLevel) {
             })
         });
     }
+}
+
+fn table_input_schema(schema: &TableSchema, read_only: bool) -> Value {
+    let col_ids: Vec<Value> = schema.columns.iter().map(|c| Value::String(c.id.clone())).collect();
+    let mut properties = Map::new();
+    properties.insert(
+        "filter".to_string(),
+        json!({
+            "description": "Filter expression string (GuapQuery syntax) or structured FilterExpr object",
+        }),
+    );
+    properties.insert(
+        "sort".to_string(),
+        json!({
+            "type": ["string", "array"],
+            "description": "Sort spec string (e.g. 'col:desc,-other') or array [{ column, direction }]",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "column": { "type": "string", "enum": col_ids },
+                    "direction": { "type": "string", "enum": ["asc", "desc"] }
+                },
+                "required": ["column"]
+            }
+        }),
+    );
+    properties.insert(
+        "columns".to_string(),
+        json!({
+            "type": "array",
+            "description": "Optional projected column IDs",
+            "items": { "type": "string", "enum": col_ids }
+        }),
+    );
+    properties.insert(
+        "offset".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+        }),
+    );
+    properties.insert(
+        "limit".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 1
+        }),
+    );
+    if !read_only {
+        properties.insert(
+            "confirm_destructive".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Must be true to permit mutating or destructive execution",
+                "default": false
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "additionalProperties": false
+    })
 }
 
 fn parse_table_query(schema: &TableSchema, args: &Value) -> Result<TableQuery, JsonRpcError> {

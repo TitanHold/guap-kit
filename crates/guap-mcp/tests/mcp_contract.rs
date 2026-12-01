@@ -993,3 +993,157 @@ fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
     assert_eq!(live_ok["result"]["structuredContent"]["rolled_back"], true);
     assert_eq!(live_ok["result"]["structuredContent"]["snapshot_id"], "rb-test-001");
 }
+
+#[test]
+fn table_provider_validates_schema_and_accepts_string_or_array_sort() {
+    let mut reg = build_registry(PolicyMode::ReadOnlyOnly);
+    let mut_schema = TableSchema::new(
+        "mutating_proc",
+        "Mutating Table",
+        vec![ColumnDef::new("id", "ID", ColumnType::Uint)],
+    );
+    reg.register_table(Arc::new(MutatingTableProvider {
+        inner: InMemoryTableProvider::new(
+            "mutating_proc",
+            "Mutating Table",
+            mut_schema,
+            vec![Row::new(1, vec![CellValue::Uint(42)])],
+        ),
+    }));
+
+    // 1. tools/list schema advertises sort union ["string", "array"] and additionalProperties: false
+    let list_resp = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 300,
+            "method": "tools/list"
+        }))
+        .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let proc_tool = tools.iter().find(|t| t["name"] == "proc_list").unwrap();
+    assert_eq!(
+        proc_tool["inputSchema"]["properties"]["sort"]["type"],
+        json!(["string", "array"])
+    );
+    assert_eq!(proc_tool["inputSchema"]["additionalProperties"], false);
+    assert!(proc_tool["inputSchema"]["properties"].get("dry_run").is_none());
+
+    // 2. Both string sort and array sort succeed on ReadOnly TableProvider
+    let str_sort = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "proc_list",
+                "arguments": { "sort": "pid:desc" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(str_sort["result"]["isError"], false);
+    let str_payload: Value = serde_json::from_str(str_sort["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(str_payload["rows"][0]["pid"], 300);
+
+    let arr_sort = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "proc_list",
+                "arguments": { "sort": [{ "column": "pid", "direction": "desc" }] }
+            }
+        }))
+        .unwrap();
+    assert_eq!(arr_sort["result"]["isError"], false);
+    let arr_payload: Value = serde_json::from_str(arr_sort["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(arr_payload["rows"][0]["pid"], 300);
+
+    // 3. Invalid arguments are rejected with -32602 (INVALID_PARAMS)
+    for (idx, bad_args) in [
+        json!({ "bogus": 1 }),
+        json!({ "dry_run": false }),
+        json!({ "sort": 123 }),
+        json!({ "sort": [{ "column": "unknown" }] }),
+        json!({ "columns": ["unknown"] }),
+        json!({ "limit": 0 }),
+        json!({ "offset": -1 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 310 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "proc_list",
+                    "arguments": bad_args
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            resp["error"]["code"],
+            JsonRpcError::INVALID_PARAMS,
+            "expected -32602 for case {idx}"
+        );
+    }
+
+    // 4. -32003 (POLICY_DENIED) takes precedence over -32602 on mutating TableProvider
+    let ro_mut = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 320,
+            "method": "tools/call",
+            "params": {
+                "name": "mutating_proc",
+                "arguments": { "bogus": 1 }
+            }
+        }))
+        .unwrap();
+    assert_eq!(ro_mut["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    reg.set_policy(PolicyMode::DryRunOnly);
+    let dry_only_mut = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 321,
+            "method": "tools/call",
+            "params": {
+                "name": "mutating_proc",
+                "arguments": { "bogus": 1, "dry_run": true, "confirm_destructive": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_mut["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Under AllowMutating without confirm_destructive -> -32003 before -32602
+    reg.set_policy(PolicyMode::AllowMutating);
+    let allow_no_confirm = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 322,
+            "method": "tools/call",
+            "params": {
+                "name": "mutating_proc",
+                "arguments": { "bogus": 1 }
+            }
+        }))
+        .unwrap();
+    assert_eq!(allow_no_confirm["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Under AllowMutating WITH confirm_destructive=true -> schema check catches bogus key (-32602)
+    let allow_confirmed_bogus = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 323,
+            "method": "tools/call",
+            "params": {
+                "name": "mutating_proc",
+                "arguments": { "bogus": 1, "confirm_destructive": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(allow_confirmed_bogus["error"]["code"], JsonRpcError::INVALID_PARAMS);
+}
