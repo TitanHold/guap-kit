@@ -1,5 +1,8 @@
 # `guap-kit` — Shared Table, Forensic Export, Dual Win32/Iced GUI & Policy-Gated MCP Toolkit
 
+> [!WARNING]
+> **Status: Active Development — Not Ready for Public Use.** GUAP and `guap-kit` are currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
+
 Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/adpaolucci/guap-kit/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -93,6 +96,16 @@ cargo test --workspace --exclude guap-gui-win32 --offline
 cargo test -p guap-gui-win32 --no-default-features --lib --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 ```
+
+---
+
+## Roadmap: Dual-Mode Support (`live-host` + `usb-forensics`, Planned)
+
+See the flagship [GUAP Roadmap](https://github.com/adpaolucci/guap/blob/main/ROADMAP.md) for the full ecosystem schedule. Planned `guap-kit` additions:
+
+- **Target-Mode Metadata & UI Indicators (`guap-table`, `guap-gui-win32`, `guap-gui-iced`):** Support `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging and profile-compatibility / `RO PASS` mount indicators.
+- **Forensic Read-Only Lock (`guap-mcp`):** Enforce `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) across mutating actions when invoked under `--profile usb-forensics`.
+- **Pre-Boot to USB Custody Chaining (`guap-export`):** Link pre-boot live baseline `CustodyManifest` records to post-boot USB triage manifests using dual SHA-256 + SHA-512 Merkle roots.
 
 ---
 
