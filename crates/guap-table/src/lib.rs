@@ -17,5 +17,5 @@ pub use query::GuapQuery;
 pub use shell::{
     ApprovalCardViewModel, ApprovalStatus, DomainCategoryNode, DomainToolEntry, ForensicCaseLock, GuapShellAction,
     GuapShellMode, GuapShellState, HostTargetPosture, InspectorTab, PivotEntity, RollbackContract, SuiteWorkbenchHost,
-    TableSnapshot, TargetEnvironment, UiPolicyPosture, pivot_entity_filter,
+    TableProvidersWorkbenchHost, TableSnapshot, TargetEnvironment, UiPolicyPosture, pivot_entity_filter,
 };

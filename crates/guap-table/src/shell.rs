@@ -1,9 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{DiffKind, TableDiff, TableTextCompare};
 use crate::model::{CellValue, TableData};
+use crate::provider::TableProvider;
 use crate::query::GuapQuery;
 
 /// Distinguishes flagship appliance mode (with 48px Rail + AI/Approval Drawer)
@@ -516,6 +518,165 @@ fn escape_filter_str(input: &str) -> String {
     input.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Generic `SuiteWorkbenchHost` adapter wrapping any suite's `Vec<Arc<dyn TableProvider>>`.
+pub struct TableProvidersWorkbenchHost {
+    suite_id: &'static str,
+    display_title: &'static str,
+    default_posture: UiPolicyPosture,
+    providers: Vec<Arc<dyn TableProvider>>,
+    irreversible_tokens: Vec<&'static str>,
+}
+
+impl TableProvidersWorkbenchHost {
+    /// Creates a new `TableProvidersWorkbenchHost` from a suite ID, static title, posture, and providers.
+    pub fn new(
+        suite_id: &'static str,
+        display_title: &'static str,
+        default_posture: UiPolicyPosture,
+        providers: Vec<Arc<dyn TableProvider>>,
+    ) -> Self {
+        Self {
+            suite_id,
+            display_title,
+            default_posture,
+            providers,
+            irreversible_tokens: Vec::new(),
+        }
+    }
+
+    /// Configures tool/argument substrings that require typed token confirmation on staged Approval Cards.
+    pub fn with_irreversible_tokens(mut self, tokens: Vec<&'static str>) -> Self {
+        self.irreversible_tokens = tokens;
+        self
+    }
+
+    /// Returns the wrapped `TableProvider` slice.
+    pub fn providers(&self) -> &[Arc<dyn TableProvider>] {
+        &self.providers
+    }
+}
+
+impl SuiteWorkbenchHost for TableProvidersWorkbenchHost {
+    fn suite_id(&self) -> &'static str {
+        self.suite_id
+    }
+
+    fn display_title(&self) -> &'static str {
+        self.display_title
+    }
+
+    fn default_posture(&self) -> UiPolicyPosture {
+        self.default_posture
+    }
+
+    fn domain_tree(&self) -> Vec<DomainCategoryNode> {
+        let mut grouped: BTreeMap<String, Vec<DomainToolEntry>> = BTreeMap::new();
+        for provider in &self.providers {
+            let tool_id = provider.tool_id();
+            let category = tool_id
+                .split_once('.')
+                .map(|(prefix, _)| prefix.to_string())
+                .unwrap_or_else(|| "tools".to_string());
+            grouped.entry(category).or_default().push(DomainToolEntry {
+                tool_id: tool_id.to_string(),
+                label: provider.schema().title,
+                is_mutating: !provider.is_read_only(),
+                target_mode_label: "Dual".to_string(),
+            });
+        }
+        grouped
+            .into_iter()
+            .map(|(cat, tools)| DomainCategoryNode {
+                category_id: cat.clone(),
+                label: cat,
+                tools,
+            })
+            .collect()
+    }
+
+    fn execute_readonly_table(
+        &self,
+        tool_id: &str,
+        query: &GuapQuery,
+        target: &TargetEnvironment,
+    ) -> Result<TableSnapshot, String> {
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.tool_id() == tool_id)
+            .ok_or_else(|| format!("unknown tool_id '{tool_id}' in {}", self.suite_id))?;
+        let data = query.execute_provider(provider.as_ref()).map_err(|e| e.to_string())?;
+        Ok(TableSnapshot {
+            tool_id: tool_id.to_string(),
+            data,
+            cli_preview: self.build_cli_preview(tool_id, query, target),
+            custody_root_sha256: None,
+        })
+    }
+
+    fn build_cli_preview(&self, tool_id: &str, query: &GuapQuery, _target: &TargetEnvironment) -> String {
+        match &query.filter_expr {
+            Some(expr) if !expr.trim().is_empty() => {
+                format!("{} {tool_id} --filter \"{}\"", self.suite_id, expr.replace('"', "\\\""))
+            }
+            _ => format!("{} {tool_id}", self.suite_id),
+        }
+    }
+
+    fn parse_cli_into_state(&mut self, raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
+        let tokens: Vec<&str> = raw_cli.split_whitespace().collect();
+        if tokens.is_empty() {
+            return Err("empty CLI command".to_string());
+        }
+        let mut query = GuapQuery::new();
+        if let Some(pos) = tokens.iter().position(|t| *t == "--filter")
+            && let Some(expr) = tokens.get(pos + 1)
+        {
+            query.filter_expr = Some(expr.trim_matches('"').to_string());
+        }
+        let tool_id = tokens
+            .iter()
+            .find(|t| self.providers.iter().any(|p| p.tool_id() == **t))
+            .map(|s| (*s).to_string())
+            .or_else(|| self.providers.first().map(|p| p.tool_id().to_string()))
+            .ok_or_else(|| "no providers registered".to_string())?;
+        Ok((tool_id, query, Vec::new()))
+    }
+
+    fn stage_mutating_action(&self, tool_id: &str, args_json: &str) -> Result<ApprovalCardViewModel, String> {
+        let lower_tool = tool_id.to_ascii_lowercase();
+        let lower_args = args_json.to_ascii_lowercase();
+        let matched_token = self
+            .irreversible_tokens
+            .iter()
+            .find(|tok| {
+                lower_tool.contains(&tok.to_ascii_lowercase()) || lower_args.contains(&tok.to_ascii_lowercase())
+            })
+            .copied();
+
+        let rollback = match matched_token {
+            Some(token) => RollbackContract::IrreversibleConfirmToken {
+                required_token: token.to_string(),
+            },
+            None => RollbackContract::ReversibleSnapshot {
+                snapshot_manifest_path: format!("custody/{}_{}.json", self.suite_id, tool_id),
+            },
+        };
+
+        Ok(ApprovalCardViewModel {
+            card_id: format!("{}-card-1", self.suite_id),
+            suite: self.suite_id.to_string(),
+            tool_name: tool_id.to_string(),
+            cli_preview: format!("{} {tool_id} --args '{args_json}'", self.suite_id),
+            json_rpc_args: args_json.to_string(),
+            dry_run_diff_summary: vec![format!("Preview staged for {}::{}", self.suite_id, tool_id)],
+            validation_warnings: Vec::new(),
+            rollback,
+            status: ApprovalStatus::Pending,
+        })
+    }
+}
+
 /// Computes a `TableTextCompare` diff using the first unique key column found or a synthetic row ID key.
 fn compute_snapshot_diff(left: &TableData, right: &TableData) -> Result<TableDiff, String> {
     if let Some(first_col) = left.schema.columns.first() {
@@ -713,5 +874,45 @@ mod tests {
         assert_eq!(diff.summary.removed, 1);
         assert_eq!(state.row_diff_kind(0), Some(DiffKind::Modified));
         assert_eq!(state.row_diff_kind(1), Some(DiffKind::Added));
+    }
+
+    #[test]
+    fn table_providers_workbench_host_groups_and_stages_irreversible_tokens() {
+        let schema = TableSchema::new(
+            "adb.devices",
+            "Connected ADB Devices",
+            vec![ColumnDef::new("serial", "Serial", ColumnType::Text)],
+        );
+        let provider: Arc<dyn TableProvider> = Arc::new(crate::provider::InMemoryTableProvider::new(
+            "adb.devices",
+            "Connected ADB Devices",
+            schema,
+            vec![Row::new(1, vec![CellValue::Text("emulator-5554".to_string())])],
+        ));
+        let host = TableProvidersWorkbenchHost::new(
+            "android2rust",
+            "android2rust ADB/Fastboot",
+            UiPolicyPosture::DryRunOnly,
+            vec![provider],
+        )
+        .with_irreversible_tokens(vec!["bootloader"]);
+
+        assert_eq!(host.suite_id(), "android2rust");
+        let tree = host.domain_tree();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].category_id, "adb");
+
+        let snap = host
+            .execute_readonly_table("adb.devices", &GuapQuery::new(), &TargetEnvironment::LiveHost)
+            .expect("snapshot");
+        assert_eq!(snap.data.rows.len(), 1);
+
+        let card = host
+            .stage_mutating_action("fastboot_flash", "{\"partition\":\"bootloader\"}")
+            .expect("staged");
+        assert!(matches!(
+            card.rollback,
+            RollbackContract::IrreversibleConfirmToken { ref required_token } if required_token == "bootloader"
+        ));
     }
 }
