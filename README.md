@@ -10,7 +10,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 [![Workspace: 5 Crates](https://img.shields.io/badge/Workspace-5%20Crates-emerald.svg)](Cargo.toml)
 [![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
-**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, and `fs2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
+**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, `fs2rust`, and `robocopy2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
 
 ---
 
