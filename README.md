@@ -49,7 +49,7 @@ guap-kit/
 ### 1. `guap-table` (`#![forbid(unsafe_code)]`)
 - **Provider Abstraction**: `TableSchema`, `ColumnDef`, `ColumnType`, `CellValue`, `Row` (with structured `detail_json` & raw-byte inspection), and `TableProvider` (`is_read_only()`).
 - **`GuapQuery` Engine**: Expression filter parser (`==`, `!=`, `<`, `<=`, `>`, `>=`, `contains`, `~` regex, boolean `AND`/`OR`/`NOT` with nesting limits & numeric `> 2^53` precision preservation), column projection, multi-column sorting, and offset/limit pagination.
-- **`TableTextCompare`**: Deterministic row-keyed diff engine comparing two tables (`Added`, `Removed`, `Modified`, `Unchanged`) with duplicate-key validation.
+- **`TableTextCompare` & Unified Cockpit Shell (`guap_table::shell`)**: Deterministic row-keyed diff engine comparing two tables (`Added`, `Removed`, `Modified`, `Unchanged`) with duplicate-key validation, plus `GuapShellState` and `SuiteWorkbenchHost` (`approve_mutating_card()`, `undo_executed_card()`) shared by Win32 and Iced cockpits.
 
 ### 2. `guap-export` (`#![forbid(unsafe_code)]`)
 - **7 Deterministic Export Formats**: `csv`, `tsv`, `json`, `jsonl`, `html` (horizontal table with strict offline CSP), `html-vertical` (record card view), and pipe-escaped `markdown`.
@@ -57,12 +57,13 @@ guap-kit/
 - **Merkle Chain-of-Custody (`CustodyManifest`)**: Computes per-leaf SHA-256 and SHA-512 hashes over every exported artifact and aggregates them into balanced `merkle_root_sha256` and `merkle_root_sha512` proofs.
 
 ### 3. `guap-gui-win32` & `guap-gui-iced`
-- **`guap-gui-win32`**: Native Windows virtual list view (`LVS_OWNERDATA` + `LVN_GETDISPINFO`) capable of smooth 25,000+ row rendering over RDP and VMs without GPU acceleration, paired with a headless-testable `Win32GridState` (`default-features = false`).
-- **`guap-gui-iced`**: Pure-Rust cross-platform `iced 0.14` (`wgpu` + `tiny-skia` CPU fallback) paginated `IcedDataGrid` supporting filter bars, sorting, detail JSON panes, and hex dump viewers.
+- **`guap-gui-win32`**: Native Windows virtual list view (`LVS_OWNERDATA` + `LVN_GETDISPINFO`) capable of smooth 25,000+ row rendering over RDP and VMs without GPU acceleration, paired with a headless-testable `Win32GridState` (`default-features = false`) and 5-zone cockpit wiring (`GuapShellAction::ApproveCard`, `GuapShellAction::UndoExecutedCard`).
+- **`guap-gui-iced`**: Pure-Rust cross-platform `iced 0.14` (`wgpu` + `tiny-skia` CPU fallback) paginated `IcedDataGrid` supporting filter bars, sorting, detail JSON panes, hex dump viewers, and unified cockpit `Approve` / `Undo` callbacks.
 
 ### 4. `guap-mcp` (`#![forbid(unsafe_code)]`)
-- **MCP Protocol `2024-11-05`**: Full JSON-RPC 2.0 `stdio` loop (`initialize`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`) with strict `-32700` parse, `-32601` unknown-method, `-32602` invalid-params, and `-32003` policy errors.
-- **`PolicyMode` Gates**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`), automatically injecting `dry_run` and `confirm_destructive` schema parameters and enforcing `ReadOnlyOnly` refusals.
+- **MCP Protocol `2024-11-05` + `guap/rollback`**: Full JSON-RPC 2.0 `stdio` loop (`initialize` advertising `capabilities.experimental.guapRollback = true`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`, and `guap/rollback`) with strict `-32700` parse, `-32601` unknown-method, `-32602` invalid-params, and `-32003` policy errors.
+- **Pure-Rust Schema Validation (`guap_mcp::schema::validate_against_schema`)**: Zero-dependency JSON Schema subset validator (`type` string/union, `properties`, `required`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`, `maxItems`, `items`, `additionalProperties`) with optional `null` tolerance vs. strict `required` `null` rejection, post-`ensure_action_schema_properties()` validation, `sort` string/array union support on `TableProvider`, and strict `-32003` (`POLICY_DENIED`) precedence before `-32602` (`INVALID_PARAMS`).
+- **`PolicyGate` & Compensating Rollback (`RollbackSnapshot` / `RollbackStore`)**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`, `supports_rollback()`, `rollback(&self, snapshot, dry_run)`), enforcing `ReadOnlyOnly` / `forensic_lock` / `validate_write_paths` / `restorable == true` checks and persisting atomic `RollbackStore` snapshots (`in_memory` or `with_dir` with `0700` Unix permissions) without altering `tools/list` counts.
 
 ---
 
