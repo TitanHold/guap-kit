@@ -8,7 +8,7 @@ pub mod markdown;
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use guap_table::TableData;
 use sha2::{Digest, Sha256, Sha512};
@@ -174,4 +174,132 @@ pub fn write_table_export(
     let sidecar = custody_sidecar_path(path);
     write_custody_manifest_json(&manifest, &sidecar)?;
     Ok(manifest)
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+        if let Ok(canon_base) = fs::canonicalize(probe) {
+            let mut out = canon_base;
+            for comp in suffix_rev.into_iter().rev() {
+                match comp {
+                    Component::Normal(s) => out.push(s),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(last) = p.components().next_back() else {
+            break;
+        };
+        match last {
+            Component::Normal(_) | Component::ParentDir | Component::CurDir => {
+                suffix_rev.push(last);
+                cur = p.parent();
+            }
+            Component::RootDir | Component::Prefix(_) => break,
+        }
+    }
+
+    // Fallback: purely lexical normalization if no existing ancestor exists.
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Returns `true` if `candidate` resolves inside (or equal to) `root` after
+/// deepest-existing-ancestor canonicalization and `..` (`ParentDir`) normalization.
+pub fn is_inside_root(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    let canon_root = canonicalize_or_normalize(root);
+    if canon_root.as_os_str().is_empty() {
+        return false;
+    }
+    let canon_candidate = canonicalize_or_normalize(candidate);
+    canon_candidate.starts_with(&canon_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_inside_root_handles_nested_nonexistent_subdirs_and_parent_dir_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_root = tmp.path().join("custody");
+        let sibling_root = tmp.path().join("evidence_other");
+        fs::create_dir_all(&evidence_root).unwrap();
+        fs::create_dir_all(&custody_root).unwrap();
+        fs::create_dir_all(&sibling_root).unwrap();
+
+        // Exact root and nested nonexistent subdirs inside existing root
+        assert!(is_inside_root(&evidence_root, &evidence_root));
+        assert!(is_inside_root(
+            &evidence_root.join("nested").join("deep").join("report.csv"),
+            &evidence_root
+        ));
+
+        // Traversal through nonexistent intermediate into evidence_root
+        assert!(is_inside_root(
+            &custody_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("evidence")
+                .join("sub")
+                .join("leak.csv"),
+            &evidence_root
+        ));
+
+        // Traversal out of evidence_root to custody_root is allowed (not inside root)
+        assert!(!is_inside_root(
+            &evidence_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("custody")
+                .join("report.csv"),
+            &evidence_root
+        ));
+
+        // Sibling directory sharing prefix and normal custody dir are outside root
+        assert!(!is_inside_root(&sibling_root.join("report.csv"), &evidence_root));
+        assert!(!is_inside_root(&custody_root.join("report.csv"), &evidence_root));
+
+        // Empty paths never match
+        assert!(!is_inside_root(Path::new(""), &evidence_root));
+        assert!(!is_inside_root(&evidence_root, Path::new("")));
+
+        // Lexical fallback when neither root nor candidate has an existing ancestor
+        let synth_root = Path::new("Z:\\nonexistent_usb_mount\\evidence");
+        assert!(is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\custody\\..\\evidence\\sub\\out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\evidence\\..\\custody\\out.csv"),
+            synth_root
+        ));
+    }
 }

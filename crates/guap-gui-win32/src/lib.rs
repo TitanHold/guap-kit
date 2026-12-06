@@ -25,7 +25,10 @@ mod host;
 mod theme;
 
 pub use cockpit::{DiffTint, PivotMenuItem, Win32CockpitWindow, Win32ShellState, run_win32_cockpit};
-pub use state::{BoundActionArgs, Win32GridState, Win32TableHostConfig, format_hex_dump, write_utf16_into_buf};
+pub use state::{
+    BoundActionArgs, USB_FORENSICS_EXPORT_REFUSAL, Win32GridState, Win32TableHostConfig, format_hex_dump,
+    validate_export_target, write_utf16_into_buf,
+};
 
 #[cfg(all(windows, feature = "native-host", not(test)))]
 pub use host::run_win32_suite;

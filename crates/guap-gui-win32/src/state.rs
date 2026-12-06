@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use guap_export::{CustodyManifest, ExportFormat, ExportOptions, write_table_export};
 use guap_mcp::{ActionCommand, ActionRiskLevel};
-use guap_table::{ColumnDef, FilterExpr, Row, SortDirection, TableData, TableProvider, TableQuery, TableSchema};
+use guap_table::{
+    ColumnDef, FilterExpr, Row, SortDirection, TableData, TableProvider, TableQuery, TableSchema, TargetEnvironment,
+};
 use serde_json::{Map, Value};
 
 /// Schema-bound arguments extracted from the active [`Win32GridState`] selection for an [`ActionCommand`].
@@ -53,6 +55,7 @@ pub struct Win32GridState {
     pub show_hex_pane: bool,
     pub dark_mode: bool,
     pub default_export_dir: Option<PathBuf>,
+    pub target_environment: TargetEnvironment,
     pub status_message: String,
     pub last_error: Option<String>,
 }
@@ -82,6 +85,7 @@ impl Win32GridState {
             show_hex_pane: config.show_hex_pane,
             dark_mode: config.dark_mode,
             default_export_dir: config.default_export_dir,
+            target_environment: TargetEnvironment::LiveHost,
             status_message: "Ready".to_string(),
             last_error: None,
         };
@@ -287,7 +291,21 @@ impl Win32GridState {
         lf.replace('\n', "\r\n")
     }
 
+    pub fn with_target_environment(mut self, target: TargetEnvironment) -> Self {
+        self.target_environment = target;
+        self
+    }
+
+    pub fn set_target_environment(&mut self, target: TargetEnvironment) {
+        self.target_environment = target;
+    }
+
+    pub fn validate_export_path(&self, path: &Path) -> Result<(), String> {
+        validate_export_target(&self.target_environment, path)
+    }
+
     pub fn export_to_path(&self, path: &Path, fmt: ExportFormat) -> anyhow::Result<CustodyManifest> {
+        self.validate_export_path(path).map_err(anyhow::Error::msg)?;
         let manifest = write_table_export(&self.data, path, fmt, &ExportOptions::default())?;
         Ok(manifest)
     }
@@ -496,6 +514,19 @@ fn lookup_row_value_for_prop(
         }
     }
     None
+}
+
+pub const USB_FORENSICS_EXPORT_REFUSAL: &str = "-32003 SAFETY REFUSAL: Cannot export inside protected evidence_root";
+
+/// Refuses export paths that resolve inside `TargetEnvironment::UsbForensics { evidence_root, .. }`.
+pub fn validate_export_target(target: &TargetEnvironment, path: &Path) -> Result<(), String> {
+    if let TargetEnvironment::UsbForensics { evidence_root, .. } = target
+        && !evidence_root.is_empty()
+        && guap_export::is_inside_root(path, Path::new(evidence_root))
+    {
+        return Err(USB_FORENSICS_EXPORT_REFUSAL.to_string());
+    }
+    Ok(())
 }
 
 /// Truncates a string to at most `max_chars` Unicode scalar values for Win32 MessageBox display.
@@ -858,5 +889,49 @@ mod tests {
         let truncated = truncate_dialog_text("αβγδεζηθ", 4);
         assert!(truncated.starts_with("αβγδ"));
         assert!(truncated.contains("truncated"));
+    }
+
+    #[test]
+    fn usb_forensics_export_guard_blocks_evidence_root_and_allows_custody_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("usb_evidence");
+        let custody_dir = tmp.path().join("custody_out");
+        std::fs::create_dir_all(&evidence_root).unwrap();
+        std::fs::create_dir_all(&custody_dir).unwrap();
+
+        let provider = make_provider("alpha", "Alpha", 3);
+        let state = Win32GridState::new(Win32TableHostConfig::default(), vec![provider], Vec::new())
+            .with_target_environment(TargetEnvironment::UsbForensics {
+                evidence_root: evidence_root.to_string_lossy().into_owned(),
+                custody_dir: custody_dir.to_string_lossy().into_owned(),
+            });
+
+        // Direct child and nested nonexistent subdir inside evidence_root are refused
+        let nested_in_evidence = evidence_root.join("nested").join("deep").join("leak.csv");
+        let err = state
+            .export_to_path(&nested_in_evidence, ExportFormat::Csv)
+            .unwrap_err();
+        assert_eq!(err.to_string(), USB_FORENSICS_EXPORT_REFUSAL);
+        assert!(!nested_in_evidence.exists());
+
+        // Traversal back into evidence_root is also refused
+        let traversal_in_evidence = custody_dir
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("usb_evidence")
+            .join("sub")
+            .join("leak.json");
+        let traversal_err = state
+            .export_to_path(&traversal_in_evidence, ExportFormat::Json)
+            .unwrap_err();
+        assert_eq!(traversal_err.to_string(), USB_FORENSICS_EXPORT_REFUSAL);
+        assert!(!traversal_in_evidence.exists());
+
+        // Export into separate custody_dir succeeds
+        let safe_out = custody_dir.join("report.csv");
+        let manifest = state.export_to_path(&safe_out, ExportFormat::Csv).unwrap();
+        assert_eq!(manifest.artifact_count, 1);
+        assert!(safe_out.is_file());
     }
 }

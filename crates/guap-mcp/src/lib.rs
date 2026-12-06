@@ -547,6 +547,14 @@ impl McpServerRegistry {
                 let write_paths = extract_write_target_paths(&normalized_args, is_mutating);
                 self.gate.validate_write_paths(&write_paths)?;
             }
+            if is_mutating
+                && self.policy() == PolicyMode::DryRunOnly
+                && normalized_args.get("dry_run").and_then(Value::as_bool) != Some(true)
+            {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "SAFETY REFUSAL: tool '{name}' requires dry_run=true under DryRunOnly policy"
+                )));
+            }
             let dry_run = parse_optional_bool(&normalized_args, "dry_run")?;
             if is_mutating {
                 self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
@@ -570,6 +578,11 @@ impl McpServerRegistry {
         if self.gate.is_forensic_locked() || self.policy() == PolicyMode::ReadOnlyOnly {
             return Err(JsonRpcError::policy_denied(
                 "SAFETY REFUSAL: guap/rollback is blocked under ReadOnlyOnly/forensic_lock policy",
+            ));
+        }
+        if self.policy() == PolicyMode::DryRunOnly && params.get("dry_run").and_then(Value::as_bool) != Some(true) {
+            return Err(JsonRpcError::policy_denied(
+                "SAFETY REFUSAL: guap/rollback requires dry_run=true under DryRunOnly policy",
             ));
         }
         let Some(params_obj) = params.as_object() else {

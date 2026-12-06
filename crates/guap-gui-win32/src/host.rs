@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::slice;
 use std::sync::Arc;
 
-use guap_export::{ExportFormat, ExportOptions, write_table_export};
+use guap_export::ExportFormat;
 use guap_mcp::{ActionCommand, ActionRiskLevel};
 use guap_table::{GuapShellAction, GuapShellMode, InspectorTab, SuiteWorkbenchHost, TableProvider, UiPolicyPosture};
 use serde_json::Value;
@@ -644,11 +644,16 @@ pub fn run_win32_suite(
                     status_ref.parts().set_texts(&[Some(msg_txt)]);
                 }
                 Err(err) => {
-                    let _ = wnd_ref.hwnd().MessageBox(
-                        &format!("Export failed: {err}"),
-                        "Export Error",
-                        co::MB::OK | co::MB::ICONERROR,
-                    );
+                    let err_txt = err.to_string();
+                    status_ref.parts().set_texts(&[Some(&err_txt)]);
+                    let dialog_txt = if err_txt.starts_with("-32003") {
+                        err_txt
+                    } else {
+                        format!("Export failed: {err_txt}")
+                    };
+                    let _ = wnd_ref
+                        .hwnd()
+                        .MessageBox(&dialog_txt, "Export Error", co::MB::OK | co::MB::ICONERROR);
                 }
             }
         }
@@ -1335,27 +1340,28 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         let cockpit_c = cockpit.clone();
         let status_c = status.clone();
         wnd.on().wm_command(cmd_id, co::CMD::Menu, move || {
-            let snap_opt = cockpit_c.borrow().current_snapshot().cloned();
-            let Some(snap) = snap_opt else {
+            let tool_id_opt = cockpit_c.borrow().current_snapshot().map(|snap| snap.tool_id.clone());
+            let Some(tool_id) = tool_id_opt else {
                 return Ok(());
             };
-            if let Ok(Some(path)) = pick_save_export(wnd_c.hwnd(), &snap.tool_id, fmt, None) {
-                match write_table_export(&snap.data, &path, fmt, &ExportOptions::default()) {
-                    Ok(manifest) => {
-                        let msg = format!(
-                            "Exported {} -> {} (SHA-256: {}...)",
-                            fmt,
-                            path.display(),
-                            &manifest.merkle_root_sha256[..12.min(manifest.merkle_root_sha256.len())]
-                        );
-                        status_c.parts().set_texts(&[Some(&msg)]);
+            if let Ok(Some(path)) = pick_save_export(wnd_c.hwnd(), &tool_id, fmt, None) {
+                let export_result = cockpit_c.borrow_mut().export_snapshot_to_path(&path, fmt);
+                match export_result {
+                    Ok(_) => {
+                        let status_msg = cockpit_c
+                            .borrow()
+                            .state()
+                            .shell
+                            .status_banner
+                            .clone()
+                            .unwrap_or_else(|| format!("Exported {fmt} -> {}", path.display()));
+                        status_c.parts().set_texts(&[Some(&status_msg)]);
                     }
-                    Err(err) => {
-                        let _ = wnd_c.hwnd().MessageBox(
-                            &format!("Export failed: {err}"),
-                            "Export Error",
-                            co::MB::OK | co::MB::ICONERROR,
-                        );
+                    Err(err_msg) => {
+                        status_c.parts().set_texts(&[Some(&err_msg)]);
+                        let _ = wnd_c
+                            .hwnd()
+                            .MessageBox(&err_msg, "Export Error", co::MB::OK | co::MB::ICONERROR);
                     }
                 }
             }

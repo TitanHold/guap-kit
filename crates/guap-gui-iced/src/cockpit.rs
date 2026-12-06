@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use guap_export::{CustodyManifest, ExportFormat, ExportOptions, write_table_export};
+use guap_export::{CustodyManifest, ExportFormat, ExportOptions, is_inside_root, write_table_export};
 use guap_table::{
     ApprovalCardViewModel, ApprovalStatus, CellValue, ColumnType, DiffKind, ForensicCaseLock, GuapQuery,
     GuapShellAction, GuapShellMode, GuapShellState, InspectorTab, PivotEntity, RollbackContract, Row,
@@ -1306,21 +1306,6 @@ fn infer_row_pivot(schema: &TableSchema, row: &Row) -> Option<(String, String, P
     None
 }
 
-fn is_inside_root(target: &Path, root: &Path) -> bool {
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canon_target = std::fs::canonicalize(target).unwrap_or_else(|_| {
-        target
-            .parent()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .map(|p| match target.file_name() {
-                Some(name) => p.join(name),
-                None => p,
-            })
-            .unwrap_or_else(|| target.to_path_buf())
-    });
-    canon_target.starts_with(&canon_root)
-}
-
 fn approval_card_banner(card: &ApprovalCardViewModel) -> String {
     match &card.status {
         ApprovalStatus::Executed {
@@ -1641,6 +1626,27 @@ mod tests {
         assert_eq!(app.state().selected_suite, "fs2rust");
         assert_eq!(app.state().selected_tool, "hash_file");
         assert!(app.state().query_text.contains("path contains"));
+
+        // 5. UsbForensics refuses export into nested nonexistent subdirs inside evidence_root
+        let ev_root = tmp.path().join("usb_ev");
+        std::fs::create_dir_all(&ev_root).unwrap();
+        let nested_ev = ev_root.join("nested").join("deep");
+        let mut ev_app =
+            IcedCockpitApp::new(MockIcedHost { tick: 0 }, GuapShellMode::FlagshipAppliance).with_export_dir(&nested_ev);
+        ev_app.state.host_posture.target_kind = TargetEnvironment::UsbForensics {
+            evidence_root: ev_root.to_string_lossy().into_owned(),
+            custody_dir: tmp.path().join("custody").to_string_lossy().into_owned(),
+        };
+        let _ = ev_app.update(CockpitMessage::ExportTable(ExportFormat::Csv));
+        assert!(ev_app.last_export_manifest().is_none());
+        assert!(
+            ev_app
+                .state()
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("-32003 SAFETY REFUSAL"))
+        );
+        assert!(!nested_ev.exists());
     }
 
     struct DelegatingMockIcedHost {

@@ -385,6 +385,44 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
     pub fn current_snapshot(&self) -> Option<&guap_table::TableSnapshot> {
         self.state.shell.current_snapshot.as_ref()
     }
+
+    /// Exports the active snapshot to `path` in `fmt`, enforcing the `UsbForensics`
+    /// `evidence_root` write boundary before creating any artifact or sidecar.
+    pub fn export_snapshot_to_path(
+        &mut self,
+        path: &std::path::Path,
+        fmt: guap_export::ExportFormat,
+    ) -> Result<guap_export::CustodyManifest, String> {
+        let Some(snap) = self.state.shell.current_snapshot.as_ref() else {
+            let msg = "No active snapshot to export".to_string();
+            self.state.shell.status_banner = Some(msg.clone());
+            return Err(msg);
+        };
+        if let Err(refusal) = crate::state::validate_export_target(&self.state.shell.host_posture.target_kind, path) {
+            self.state.shell.status_banner = Some(refusal.clone());
+            return Err(refusal);
+        }
+        match guap_export::write_table_export(&snap.data, path, fmt, &guap_export::ExportOptions::default()) {
+            Ok(manifest) => {
+                let msg = format!(
+                    "Exported {} -> {} (SHA-256: {}...)",
+                    fmt,
+                    path.display(),
+                    &manifest.merkle_root_sha256[..12.min(manifest.merkle_root_sha256.len())]
+                );
+                if let Some(active) = self.state.shell.current_snapshot.as_mut() {
+                    active.custody_root_sha256 = Some(manifest.merkle_root_sha256.clone());
+                }
+                self.state.shell.status_banner = Some(msg);
+                Ok(manifest)
+            }
+            Err(err) => {
+                let msg = format!("Export failed: {err}");
+                self.state.shell.status_banner = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
 }
 
 fn approval_card_banner(card: &ApprovalCardViewModel) -> String {
@@ -1023,5 +1061,55 @@ mod tests {
                     .is_some_and(|s| s.contains("0123456789🦀a"))
             );
         }
+    }
+
+    #[test]
+    fn win32_cockpit_usb_forensics_refuses_export_inside_evidence_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("usb_evidence");
+        let custody_dir = tmp.path().join("custody_out");
+        std::fs::create_dir_all(&evidence_root).unwrap();
+        std::fs::create_dir_all(&custody_dir).unwrap();
+
+        let mut cockpit = Win32CockpitWindow::new(MockSuiteHost { version: 0 }, GuapShellMode::FlagshipAppliance);
+        cockpit.state.shell.host_posture.target_kind = TargetEnvironment::UsbForensics {
+            evidence_root: evidence_root.to_string_lossy().into_owned(),
+            custody_dir: custody_dir.to_string_lossy().into_owned(),
+        };
+
+        let nested_in_evidence = evidence_root.join("nested").join("deep").join("leak.csv");
+        let err = cockpit
+            .export_snapshot_to_path(&nested_in_evidence, guap_export::ExportFormat::Csv)
+            .unwrap_err();
+        assert_eq!(err, crate::state::USB_FORENSICS_EXPORT_REFUSAL);
+        assert_eq!(
+            cockpit.state().shell.status_banner.as_deref(),
+            Some(crate::state::USB_FORENSICS_EXPORT_REFUSAL)
+        );
+        assert!(!nested_in_evidence.exists());
+
+        let traversal_in_evidence = custody_dir
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("usb_evidence")
+            .join("leak.md");
+        let traversal_err = cockpit
+            .export_snapshot_to_path(&traversal_in_evidence, guap_export::ExportFormat::Markdown)
+            .unwrap_err();
+        assert_eq!(traversal_err, crate::state::USB_FORENSICS_EXPORT_REFUSAL);
+        assert!(!traversal_in_evidence.exists());
+
+        let safe_out = custody_dir.join("cockpit_export.csv");
+        let manifest = cockpit
+            .export_snapshot_to_path(&safe_out, guap_export::ExportFormat::Csv)
+            .unwrap();
+        assert_eq!(
+            cockpit
+                .current_snapshot()
+                .and_then(|s| s.custody_root_sha256.as_deref()),
+            Some(manifest.merkle_root_sha256.as_str())
+        );
+        assert!(safe_out.is_file());
     }
 }

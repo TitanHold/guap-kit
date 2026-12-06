@@ -334,6 +334,7 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
         .unwrap();
     assert_eq!(dry_only_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
 
+    // Non-boolean dry_run under DryRunOnly still triggers -32003 policy refusal before -32602
     let dry_only_bad_type = reg
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
@@ -345,7 +346,21 @@ fn policy_gates_enforce_32003_and_allow_confirmed_mutations() {
             }
         }))
         .unwrap();
-    assert_eq!(dry_only_bad_type["error"]["code"], JsonRpcError::INVALID_PARAMS);
+    assert_eq!(dry_only_bad_type["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // ReadOnly action with non-boolean dry_run under DryRunOnly is not mutating, so returns -32602
+    let dry_only_ro_bad_type = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 430,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect_status",
+                "arguments": { "dry_run": "true" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_ro_bad_type["error"]["code"], JsonRpcError::INVALID_PARAMS);
 
     // Switch back to AllowMutating for confirmed execution check
     reg.set_policy(PolicyMode::AllowMutating);
@@ -780,6 +795,20 @@ fn action_dispatch_validates_augmented_schema_with_32003_precedence() {
         .unwrap();
     assert_eq!(dry_only_live_invalid["error"]["code"], JsonRpcError::POLICY_DENIED);
 
+    // DryRunOnly + non-boolean dry_run on mutating tool -> -32003 before -32602
+    let dry_only_bad_dry_type = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1020,
+            "method": "tools/call",
+            "params": {
+                "name": "strict_svc_toggle",
+                "arguments": { "dry_run": "bad", "extra": 123 }
+            }
+        }))
+        .unwrap();
+    assert_eq!(dry_only_bad_dry_type["error"]["code"], JsonRpcError::POLICY_DENIED);
+
     // DryRunOnly + dry_run: true + missing required / unknown field -> -32602
     let dry_only_preview_invalid = reg
         .handle_jsonrpc_request(&json!({
@@ -886,9 +915,10 @@ fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
         .unwrap();
     assert_eq!(lock_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
 
-    // 2. DryRunOnly checks params, rejects missing/non-restorable snapshot (-32602), permits dry_run=true, blocks live (-32003)
+    // 2. DryRunOnly enforces -32003 when dry_run != true BEFORE snapshot/restorable checks (-32602);
+    //    when dry_run=true is supplied, rejects missing/non-restorable snapshot (-32602) and permits valid preview.
     reg.set_policy(PolicyMode::DryRunOnly);
-    let missing_snap = reg
+    let missing_dry_run_and_snap = reg
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
             "id": 203,
@@ -896,9 +926,39 @@ fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
             "params": {}
         }))
         .unwrap();
-    assert_eq!(missing_snap["error"]["code"], JsonRpcError::INVALID_PARAMS);
+    assert_eq!(missing_dry_run_and_snap["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    let bad_dry_and_malformed_snap = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2031,
+            "method": "guap/rollback",
+            "params": { "snapshot": "malformed", "dry_run": "true" }
+        }))
+        .unwrap();
+    assert_eq!(bad_dry_and_malformed_snap["error"]["code"], JsonRpcError::POLICY_DENIED);
 
     let non_restorable = RollbackSnapshot::non_restorable("strict_svc_toggle", "Spooler", json!({}), "irreversible");
+    let non_rest_no_dry = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2032,
+            "method": "guap/rollback",
+            "params": { "snapshot": non_restorable, "dry_run": false }
+        }))
+        .unwrap();
+    assert_eq!(non_rest_no_dry["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    let missing_snap_with_dry = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2033,
+            "method": "guap/rollback",
+            "params": { "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(missing_snap_with_dry["error"]["code"], JsonRpcError::INVALID_PARAMS);
+
     let non_rest_err = reg
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
