@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use guap_export::{CustodyManifest, ExportFormat, ExportOptions, is_inside_root, write_table_export};
 use guap_table::{
-    ApprovalCardViewModel, ApprovalStatus, CellValue, ColumnType, DiffKind, ForensicCaseLock, GuapQuery,
-    GuapShellAction, GuapShellMode, GuapShellState, InspectorTab, PivotEntity, RollbackContract, Row,
+    ApprovalCardViewModel, ApprovalStatus, CellValue, ColumnType, DiffKind, EvidenceMountStatus, ForensicCaseLock,
+    GuapQuery, GuapShellAction, GuapShellMode, GuapShellState, InspectorTab, PivotEntity, RollbackContract, Row,
     SuiteWorkbenchHost, TableSchema, TargetEnvironment, UiPolicyPosture,
 };
 use iced::widget::{button, column, container, row, rule, scrollable, space, stack, text, text_input};
@@ -216,6 +216,14 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
     /// Returns an immutable reference to the mounted suite host.
     pub fn host(&self) -> &H {
         &self.host
+    }
+
+    fn profile_badge_label(&self) -> String {
+        format!("Profile: {}", self.state.host_posture.profile_label())
+    }
+
+    fn mount_badge_label(&self) -> String {
+        format!("Mount: {}", self.state.host_posture.mount_status().badge_label())
     }
 
     /// Returns the active semantic palette (`dark` or `light`).
@@ -615,6 +623,14 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
         } else {
             "Standard User"
         };
+        let profile_label = self.profile_badge_label();
+        let mount_status = self.state.host_posture.mount_status();
+        let mount_label = self.mount_badge_label();
+        let mount_color = match mount_status {
+            EvidenceMountStatus::ReadOnlyVerified => palette.safety_readonly,
+            EvidenceMountStatus::Writable => palette.safety_mutating,
+            EvidenceMountStatus::Unverified => palette.safety_dryrun,
+        };
         let target_label = format!("Target: {}", self.state.host_posture.target_kind.display_label());
 
         let locker_label = if let Some(lock) = &self.state.forensic_lock {
@@ -626,6 +642,8 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
         let mut bar = row![
             posture_pill,
             text(priv_label).size(11).color(palette.text_muted),
+            text(profile_label).size(11).color(palette.accent_focus),
+            text(mount_label).size(11).color(mount_color),
             text(target_label).size(11).color(palette.text_primary),
             button(text(locker_label).size(11))
                 .on_press(CockpitMessage::ToggleForensicSample)
@@ -1926,5 +1944,27 @@ mod tests {
                     .is_some_and(|s| s.contains("0123456789🦀a"))
             );
         }
+    }
+
+    #[test]
+    fn iced_cockpit_header_badges_follow_shell_target_state() {
+        let mut app = IcedCockpitApp::new(DelegatingMockIcedHost::new(), GuapShellMode::FlagshipAppliance);
+        assert_eq!(app.profile_badge_label(), "Profile: Live Host");
+        assert_eq!(app.mount_badge_label(), "Mount: RW ALERT");
+
+        app.state.host_posture.target_kind = TargetEnvironment::UsbForensics {
+            evidence_root: "E:\\".to_string(),
+            custody_dir: "C:\\custody".to_string(),
+        };
+        assert_eq!(app.profile_badge_label(), "Profile: USB Forensics");
+        assert_eq!(app.mount_badge_label(), "Mount: UNVERIFIED");
+
+        app.state.host_posture.read_only_mount_verified = true;
+        assert_eq!(app.mount_badge_label(), "Mount: RO PASS");
+
+        app.state.host_posture.target_kind = TargetEnvironment::OfflineArtifact {
+            path: "evidence.E01".to_string(),
+        };
+        assert_eq!(app.profile_badge_label(), "Profile: Offline Target");
     }
 }

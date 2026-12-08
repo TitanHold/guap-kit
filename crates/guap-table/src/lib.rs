@@ -16,8 +16,9 @@ pub use model::{CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData,
 pub use provider::{InMemoryTableProvider, TableProvider, apply_query};
 pub use query::GuapQuery;
 pub use shell::{
-    ApprovalCardViewModel, ApprovalStatus, DomainCategoryNode, DomainToolEntry, ForensicCaseLock, GuapShellAction,
-    GuapShellMode, GuapShellState, HostTargetPosture, InspectorTab, PivotEntity, RollbackContract, SuiteWorkbenchHost,
-    TableProvidersWorkbenchHost, TableSnapshot, TargetEnvironment, UiPolicyPosture, pivot_entity_filter,
+    ApprovalCardViewModel, ApprovalStatus, DomainCategoryNode, DomainToolEntry, EvidenceMountStatus, ForensicCaseLock,
+    GuapShellAction, GuapShellMode, GuapShellState, HostTargetPosture, InspectorTab, PivotEntity, RollbackContract,
+    SuiteWorkbenchHost, TableProvidersWorkbenchHost, TableSnapshot, TargetEnvironment, UiPolicyPosture,
+    pivot_entity_filter,
 };
 pub use target::{GuapToolTargetMetadata, OperatingSystem, TargetContext, TargetMode, TargetProfile};
