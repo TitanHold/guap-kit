@@ -1062,6 +1062,28 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         },
     );
 
+    let profile_label_text = cockpit.borrow().profile_badge_label();
+    let profile_label = gui::Label::new(
+        &wnd,
+        gui::LabelOpts {
+            text: &profile_label_text,
+            position: gui::dpi(930, 12),
+            size: gui::dpi(150, 20),
+            ..Default::default()
+        },
+    );
+
+    let mount_label_text = cockpit.borrow().mount_badge_label();
+    let mount_label = gui::Label::new(
+        &wnd,
+        gui::LabelOpts {
+            text: &mount_label_text,
+            position: gui::dpi(1086, 12),
+            size: gui::dpi(150, 20),
+            ..Default::default()
+        },
+    );
+
     let list = gui::ListView::new(
         &wnd,
         gui::ListViewOpts {
@@ -1131,7 +1153,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         let list_c = list.clone();
         let inspector_c = inspector.clone();
         let status_c = status.clone();
-        let _query_lbl_c = query_lbl;
+        let _keep_header_labels = (query_lbl, profile_label, mount_label);
         wnd.on().wm_size(move |p| {
             if p.request == co::SIZE_R::MINIMIZED || p.client_area.cx <= 0 || p.client_area.cy <= 0 {
                 return Ok(());

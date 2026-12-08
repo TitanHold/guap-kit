@@ -202,6 +202,16 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
         &self.host
     }
 
+    /// Returns the active target profile badge text for the native cockpit header.
+    pub fn profile_badge_label(&self) -> String {
+        format!("Profile: {}", self.state.shell.host_posture.profile_label())
+    }
+
+    /// Returns the evidence mount badge text for the native cockpit header.
+    pub fn mount_badge_label(&self) -> String {
+        format!("Mount: {}", self.state.shell.host_posture.mount_status().badge_label())
+    }
+
     /// Dispatches a `GuapShellAction`, refreshing or hydrating CLI state via `SuiteWorkbenchHost` when needed.
     pub fn dispatch(&mut self, action: GuapShellAction) {
         match action {
@@ -1111,5 +1121,27 @@ mod tests {
             Some(manifest.merkle_root_sha256.as_str())
         );
         assert!(safe_out.is_file());
+    }
+
+    #[test]
+    fn win32_cockpit_header_badges_follow_shell_target_state() {
+        let mut cockpit = Win32CockpitWindow::new(MockSuiteHost { version: 0 }, GuapShellMode::FlagshipAppliance);
+        assert_eq!(cockpit.profile_badge_label(), "Profile: Live Host");
+        assert_eq!(cockpit.mount_badge_label(), "Mount: RW ALERT");
+
+        cockpit.state.shell.host_posture.target_kind = TargetEnvironment::UsbForensics {
+            evidence_root: "E:\\".to_string(),
+            custody_dir: "C:\\custody".to_string(),
+        };
+        assert_eq!(cockpit.profile_badge_label(), "Profile: USB Forensics");
+        assert_eq!(cockpit.mount_badge_label(), "Mount: UNVERIFIED");
+
+        cockpit.state.shell.host_posture.read_only_mount_verified = true;
+        assert_eq!(cockpit.mount_badge_label(), "Mount: RO PASS");
+
+        cockpit.state.shell.host_posture.target_kind = TargetEnvironment::OfflineArtifact {
+            path: "evidence.E01".to_string(),
+        };
+        assert_eq!(cockpit.profile_badge_label(), "Profile: Offline Target");
     }
 }

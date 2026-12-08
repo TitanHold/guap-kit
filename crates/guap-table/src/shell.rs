@@ -62,6 +62,47 @@ pub struct HostTargetPosture {
     pub read_only_mount_verified: bool,
 }
 
+impl HostTargetPosture {
+    /// Returns the active target profile shown in the cockpit.
+    pub fn profile_label(&self) -> &'static str {
+        self.target_kind.profile_label()
+    }
+
+    /// Returns the evidence-mount status without inferring verification from the selected target.
+    pub fn mount_status(&self) -> EvidenceMountStatus {
+        match &self.target_kind {
+            TargetEnvironment::LiveHost => EvidenceMountStatus::Writable,
+            TargetEnvironment::OfflineArtifact { .. } | TargetEnvironment::UsbForensics { .. } => {
+                if self.read_only_mount_verified {
+                    EvidenceMountStatus::ReadOnlyVerified
+                } else {
+                    EvidenceMountStatus::Unverified
+                }
+            }
+            TargetEnvironment::ConnectedDevice { .. } => EvidenceMountStatus::Unverified,
+        }
+    }
+}
+
+/// Evidence mount state displayed in the cockpit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceMountStatus {
+    ReadOnlyVerified,
+    Writable,
+    Unverified,
+}
+
+impl EvidenceMountStatus {
+    /// Returns the concise cockpit badge label for this mount state.
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::ReadOnlyVerified => "RO PASS",
+            Self::Writable => "RW ALERT",
+            Self::Unverified => "UNVERIFIED",
+        }
+    }
+}
+
 impl Default for HostTargetPosture {
     fn default() -> Self {
         Self {
@@ -91,10 +132,20 @@ pub enum TargetEnvironment {
 }
 
 impl TargetEnvironment {
+    /// Returns the concise active-profile badge label for the cockpit.
+    pub fn profile_label(&self) -> &'static str {
+        match self {
+            Self::LiveHost => "Live Host",
+            Self::OfflineArtifact { .. } => "Offline Target",
+            Self::UsbForensics { .. } => "USB Forensics",
+            Self::ConnectedDevice { .. } => "Connected Device",
+        }
+    }
+
     /// Returns a concise display label for the Zone 1 target selector.
     pub fn display_label(&self) -> String {
         match self {
-            Self::LiveHost => "Local Host".to_string(),
+            Self::LiveHost => "Live Host".to_string(),
             Self::OfflineArtifact { path } => format!("Offline: {path}"),
             Self::UsbForensics { evidence_root, .. } => format!("USB Forensics: {evidence_root}"),
             Self::ConnectedDevice { transport, serial } => format!("{transport}: {serial}"),
@@ -752,6 +803,41 @@ fn with_row_id_column(data: &TableData) -> TableData {
 mod tests {
     use super::*;
     use crate::model::{ColumnDef, ColumnType, Row, TableSchema};
+
+    #[test]
+    fn host_target_posture_indicators_fail_closed() {
+        let live = HostTargetPosture::default();
+        assert_eq!(live.profile_label(), "Live Host");
+        assert_eq!(live.target_kind.display_label(), "Live Host");
+        assert_eq!(live.mount_status().badge_label(), "RW ALERT");
+
+        let mut usb = HostTargetPosture {
+            target_kind: TargetEnvironment::UsbForensics {
+                evidence_root: "E:\\".to_string(),
+                custody_dir: "C:\\custody".to_string(),
+            },
+            ..HostTargetPosture::default()
+        };
+        assert_eq!(usb.profile_label(), "USB Forensics");
+        assert_eq!(usb.target_kind.display_label(), "USB Forensics: E:\\");
+        assert_eq!(usb.mount_status().badge_label(), "UNVERIFIED");
+        usb.read_only_mount_verified = true;
+        assert_eq!(usb.mount_status().badge_label(), "RO PASS");
+
+        let offline = TargetEnvironment::OfflineArtifact {
+            path: "evidence.E01".to_string(),
+        };
+        assert_eq!(offline.profile_label(), "Offline Target");
+        assert_eq!(offline.display_label(), "Offline: evidence.E01");
+        assert_eq!(
+            TargetEnvironment::ConnectedDevice {
+                transport: "ADB".to_string(),
+                serial: "device-01".to_string()
+            }
+            .profile_label(),
+            "Connected Device"
+        );
+    }
 
     fn sample_snapshot(rows: Vec<(u64, u64, &str)>) -> TableSnapshot {
         let schema = TableSchema::new(
