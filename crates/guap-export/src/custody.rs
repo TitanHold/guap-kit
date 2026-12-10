@@ -21,12 +21,12 @@ pub struct MountVerification {
 
 impl MountVerification {
     /// Returns true when read-only verification succeeded and all strict forensic
-    /// mount flags (`ro`, `noatime`, `nodev`, `noexec`) are present.
+    /// mount flags (`ro`, `noatime`, `nodev`, `noexec`, `nosuid`) are present.
     pub fn has_strict_forensic_flags(&self) -> bool {
         if !self.is_read_only_verified {
             return false;
         }
-        let required_flags = ["ro", "noatime", "nodev", "noexec"];
+        let required_flags = ["ro", "noatime", "nodev", "noexec", "nosuid"];
         required_flags.iter().all(|rf| self.mount_flags.iter().any(|f| f == rf))
     }
 }
@@ -419,6 +419,17 @@ mod tests {
             ..strict.clone()
         };
         assert!(!missing_noexec.has_strict_forensic_flags());
+
+        let missing_nosuid = MountVerification {
+            mount_flags: vec![
+                "ro".to_string(),
+                "noatime".to_string(),
+                "nodev".to_string(),
+                "noexec".to_string(),
+            ],
+            ..strict.clone()
+        };
+        assert!(!missing_nosuid.has_strict_forensic_flags());
 
         let unverified = MountVerification {
             is_read_only_verified: false,
