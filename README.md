@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Status: Active Development — Not Ready for Public Use.** GUAP and `guap-kit` are currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
 
-Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/adpaolucci/guap-kit/wiki)
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/TitanHold/guap-kit/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
@@ -102,7 +102,7 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 
 ## Roadmap: Dual-Mode Support (`live-host` + `usb-forensics`, Planned)
 
-See the flagship [GUAP Roadmap](https://github.com/adpaolucci/guap/blob/main/ROADMAP.md) for the full ecosystem schedule. Planned `guap-kit` additions:
+See the flagship [GUAP Roadmap](https://github.com/TitanHold/guap/blob/main/ROADMAP.md) for the full ecosystem schedule. Planned `guap-kit` additions:
 
 - **Target-Mode Metadata & UI Indicators (`guap-table`, `guap-gui-win32`, `guap-gui-iced`):** Support `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging and profile-compatibility / `RO PASS` mount indicators.
 - **Forensic Read-Only Lock (`guap-mcp`):** Enforce `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) across mutating actions when invoked under `--profile usb-forensics`.
@@ -112,14 +112,14 @@ See the flagship [GUAP Roadmap](https://github.com/adpaolucci/guap/blob/main/ROA
 
 ## Wiki Documentation
 
-Explore the full [`guap-kit` Project Wiki](https://github.com/adpaolucci/guap-kit/wiki):
-- [Architecture](https://github.com/adpaolucci/guap-kit/wiki/Architecture)
-- [Table Query & Diff Engine (`guap-table`)](https://github.com/adpaolucci/guap-kit/wiki/Table-Query-and-Diff-Engine)
-- [Exports & Merkle Custody (`guap-export`)](https://github.com/adpaolucci/guap-kit/wiki/Exports-and-Merkle-Custody)
-- [Dual GUI Hosts: Win32 & Iced](https://github.com/adpaolucci/guap-kit/wiki/Dual-GUI-Hosts-Win32-and-Iced)
-- [MCP Protocol & Policy Gates (`guap-mcp`)](https://github.com/adpaolucci/guap-kit/wiki/MCP-Protocol-and-Policy-Gates)
-- [Building, Testing & Downstream Integration](https://github.com/adpaolucci/guap-kit/wiki/Building-Testing-and-Integration)
-- [Security & Stability](https://github.com/adpaolucci/guap-kit/wiki/Security-and-Stability)
+Explore the full [`guap-kit` Project Wiki](https://github.com/TitanHold/guap-kit/wiki):
+- [Architecture](https://github.com/TitanHold/guap-kit/wiki/Architecture)
+- [Table Query & Diff Engine (`guap-table`)](https://github.com/TitanHold/guap-kit/wiki/Table-Query-and-Diff-Engine)
+- [Exports & Merkle Custody (`guap-export`)](https://github.com/TitanHold/guap-kit/wiki/Exports-and-Merkle-Custody)
+- [Dual GUI Hosts: Win32 & Iced](https://github.com/TitanHold/guap-kit/wiki/Dual-GUI-Hosts-Win32-and-Iced)
+- [MCP Protocol & Policy Gates (`guap-mcp`)](https://github.com/TitanHold/guap-kit/wiki/MCP-Protocol-and-Policy-Gates)
+- [Building, Testing & Downstream Integration](https://github.com/TitanHold/guap-kit/wiki/Building-Testing-and-Integration)
+- [Security & Stability](https://github.com/TitanHold/guap-kit/wiki/Security-and-Stability)
 
 ## License
 
