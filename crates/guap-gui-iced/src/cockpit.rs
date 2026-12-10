@@ -27,7 +27,7 @@ pub struct RunbookCardSpec {
     pub summary: &'static str,
 }
 
-/// The six deterministic `<200ms` Flagship Runbooks rendered on the home dashboard.
+/// The six deterministic read-only Flagship Runbooks rendered on the home dashboard.
 pub const FLAGSHIP_RUNBOOKS: [RunbookCardSpec; 6] = [
     RunbookCardSpec {
         id: "health_and_security_posture",
@@ -387,9 +387,7 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                 if !self.state.selected_tool.is_empty() {
                     let _ = self.refresh_active_tool();
                 }
-                self.state.status_banner = Some(format!(
-                    "Runbook '{runbook_id}' executed (<200ms) — inspect results in Zone 4"
-                ));
+                self.state.status_banner = Some(format!("Runbook '{runbook_id}' executed — inspect results in Zone 4"));
             }
             CockpitMessage::DiagnoseRunbookWithAi(runbook_id) => {
                 if matches!(self.state.mode, GuapShellMode::FlagshipAppliance) {
@@ -397,7 +395,7 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                 }
                 self.active_meta_tool_chip = Some("guap_run_runbook".to_string());
                 self.state.status_banner = Some(format!(
-                    "Local AI (127.0.0.1) seeded with <200ms digest for '{runbook_id}'"
+                    "Local AI (127.0.0.1) seeded with the runbook digest for '{runbook_id}'"
                 ));
             }
             CockpitMessage::ClickMetaToolChip(chip) => {
@@ -907,7 +905,7 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                         row![
                             text(rb.title).size(12),
                             space().width(Length::Fill),
-                            text("<200ms").size(10).color(palette.safety_readonly),
+                            text("read-only").size(10).color(palette.safety_readonly),
                         ]
                         .align_y(Alignment::Center),
                         text(format!("Domain: {}", rb.domain))
@@ -915,7 +913,7 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
                             .color(palette.text_muted),
                         text(rb.summary).size(11).color(palette.text_muted),
                         row![
-                            button(text("Run (<200ms)").size(10))
+                            button(text("Run").size(10))
                                 .on_press(CockpitMessage::RunRunbook(rb_id_run))
                                 .style(button::primary),
                             button(text("Diagnose with Local AI").size(10))
