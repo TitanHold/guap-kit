@@ -236,7 +236,42 @@ pub fn is_inside_root(candidate: &Path, root: &Path) -> bool {
         return false;
     }
     let canon_candidate = canonicalize_or_normalize(candidate);
-    canon_candidate.starts_with(&canon_root)
+    path_starts_with(&canon_candidate, &canon_root)
+}
+
+/// Component-wise prefix check.
+///
+/// On Windows, `fs::canonicalize` returns verbatim (`\\?\`) paths with on-disk casing,
+/// while the lexical fallback keeps whatever the caller typed. Both sides are therefore
+/// reduced to a non-verbatim form and compared case-insensitively so a differently cased
+/// or differently prefixed path cannot slip past write-separation checks.
+#[cfg(windows)]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    let cand = windows_comparable_components(candidate);
+    let root = windows_comparable_components(root);
+    cand.len() >= root.len() && cand[..root.len()] == root[..]
+}
+
+#[cfg(not(windows))]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+#[cfg(windows)]
+fn windows_comparable_components(path: &Path) -> Vec<String> {
+    let raw = path.as_os_str().to_string_lossy();
+    let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    Path::new(&plain)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
 }
 
 #[cfg(test)]
@@ -292,6 +327,13 @@ mod tests {
         assert!(!is_inside_root(&evidence_root, Path::new("")));
 
         // Lexical fallback when neither root nor candidate has an existing ancestor
+        // (Windows drive-letter syntax only parses as a path prefix on Windows).
+        #[cfg(windows)]
+        assert_windows_lexical_fallback();
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_lexical_fallback() {
         let synth_root = Path::new("Z:\\nonexistent_usb_mount\\evidence");
         assert!(is_inside_root(
             Path::new("Z:\\nonexistent_usb_mount\\custody\\..\\evidence\\sub\\out.csv"),
@@ -299,6 +341,37 @@ mod tests {
         ));
         assert!(!is_inside_root(
             Path::new("Z:\\nonexistent_usb_mount\\evidence\\..\\custody\\out.csv"),
+            synth_root
+        ));
+
+        // Case and verbatim-prefix differences must not bypass the check.
+        assert!(is_inside_root(
+            Path::new("z:\\NONEXISTENT_USB_MOUNT\\Evidence\\sub\\out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new("\\\\?\\Z:\\nonexistent_usb_mount\\evidence\\out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\evidence_other\\out.csv"),
+            synth_root
+        ));
+    }
+
+    #[test]
+    fn is_inside_root_posix_lexical_fallback_resolves_parent_dirs() {
+        let synth_root = Path::new("/nonexistent_guap_usb_mount/evidence");
+        assert!(is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/custody/../evidence/sub/out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/evidence/../custody/out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/evidence_other/out.csv"),
             synth_root
         ));
     }
