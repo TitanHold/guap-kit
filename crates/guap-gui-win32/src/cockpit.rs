@@ -460,6 +460,7 @@ fn approval_card_banner(card: &ApprovalCardViewModel) -> String {
         ApprovalStatus::RolledBack => format!("Rolled back card {} via CustodyManifest", card.card_id),
         ApprovalStatus::Pending => format!("Approval Card {} remains pending", card.card_id),
         ApprovalStatus::Rejected => format!("Approval Card {} rejected", card.card_id),
+        ApprovalStatus::Stale => format!("Approval Card {} is stale and must be re-previewed", card.card_id),
     }
 }
 

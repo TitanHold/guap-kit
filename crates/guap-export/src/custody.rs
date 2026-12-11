@@ -37,6 +37,7 @@ pub enum EdgeCaseFlag {
     VolumeEncrypted,
     HibernationActive,
     LiveOnlySkipped,
+    SystemHiveMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

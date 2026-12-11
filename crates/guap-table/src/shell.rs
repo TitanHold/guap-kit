@@ -218,6 +218,8 @@ pub enum ApprovalStatus {
     },
     RolledBack,
     Rejected,
+    /// Preview diverged on revalidation before execution; card cannot be approved.
+    Stale,
 }
 
 /// Metadata entry for a single tool in the Zone 2 Domain Tree.
