@@ -30,7 +30,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 
 ```text
 guap-kit/
-├── Cargo.toml                  # Workspace root (5 crates, resolver = "2", edition 2024, MSRV 1.89, Apache-2.0)
+├── Cargo.toml                  # Workspace root (6 crates, resolver = "2", edition 2024, MSRV 1.89, Apache-2.0)
 ├── deny.toml                   # cargo-deny license & security advisory policy
 ├── rustfmt.toml                # Shared workspace formatting configuration
 ├── LICENSE / NOTICE            # Apache-2.0 license & attribution notices
@@ -39,7 +39,8 @@ guap-kit/
     ├── guap-export/            # `#![forbid(unsafe_code)]` 7-format exporter (CSV/TSV/JSON/JSONL/HTML/HTML-V/MD) + Merkle CustodyManifest
     ├── guap-gui-win32/         # Reusable native Win32 virtual SysListView32 host (`LVS_OWNERDATA`, DWM/UxTheme dark mode, hex pane)
     ├── guap-gui-iced/          # `#![forbid(unsafe_code)]` Reusable Iced 0.14 paginated IcedDataGrid & JSON/hex inspector
-    └── guap-mcp/               # `#![forbid(unsafe_code)]` MCP JSON-RPC 2.0 (2024-11-05) stdio registry with PolicyMode gates
+    ├── guap-mcp/               # `#![forbid(unsafe_code)]` MCP JSON-RPC 2.0 (2024-11-05) stdio registry with PolicyMode gates
+    └── guap-volume/            # Read-only volume probes for forensic evidence roots (macOS `statfs`, Windows volume + disk write protection)
 ```
 
 ---
@@ -64,6 +65,10 @@ guap-kit/
 - **MCP Protocol `2024-11-05` + `guap/rollback`**: Full JSON-RPC 2.0 `stdio` loop (`initialize` advertising `capabilities.experimental.guapRollback = true`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`, and `guap/rollback`) with strict `-32700` parse, `-32601` unknown-method, `-32602` invalid-params, and `-32003` policy errors.
 - **Pure-Rust Schema Validation (`guap_mcp::schema::validate_against_schema`)**: Zero-dependency JSON Schema subset validator (`type` string/union, `properties`, `required`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`, `maxItems`, `items`, `additionalProperties`) with optional `null` tolerance vs. strict `required` `null` rejection, post-`ensure_action_schema_properties()` validation, `sort` string/array union support on `TableProvider`, and strict `-32003` (`POLICY_DENIED`) precedence before `-32602` (`INVALID_PARAMS`).
 - **`PolicyGate` & Compensating Rollback (`RollbackSnapshot` / `RollbackStore`)**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`, `supports_rollback()`, `rollback(&self, snapshot, dry_run)`), enforcing `ReadOnlyOnly` / `forensic_lock` / `validate_write_paths` / `restorable == true` checks and persisting atomic `RollbackStore` snapshots (`in_memory` or `with_dir` with `0700` Unix permissions) without altering `tools/list` counts.
+
+### 5. `guap-volume`
+- **Evidence-Root Volume Probes**: `probe_volume(path)` reports the volume under a forensic evidence root as a `MountVerification`. On macOS it maps `statfs(2)` flags to `ro`, `noatime`, `nodev`, `noexec`, `nosuid`. On Windows it requires `FILE_READ_ONLY_VOLUME` (`GetVolumeInformationW`) and a write-protected disk (`IOCTL_DISK_IS_WRITABLE` failing with `ERROR_WRITE_PROTECT`). Linux callers keep parsing `/proc/mounts`.
+- **Per-Host Policy**: `HostPlatform::required_flags()` and `is_strict_for()` give Runbook #7 one place to decide whether triage may start. Every `unsafe` block carries a `// SAFETY:` note under `#![deny(clippy::undocumented_unsafe_blocks)]`; the probes open volumes with a zero access mask (metadata only).
 
 ---
 

@@ -6,6 +6,7 @@ members = [
     "crates/guap-gui-win32",
     "crates/guap-gui-iced",
     "crates/guap-mcp",
+    "crates/guap-volume",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ guap-export = { path = "crates/guap-export" }
 guap-gui-win32 = { path = "crates/guap-gui-win32" }
 guap-gui-iced = { path = "crates/guap-gui-iced" }
 guap-mcp = { path = "crates/guap-mcp" }
+guap-volume = { path = "crates/guap-volume" }
 
 anyhow = "1.0"
 thiserror = "2.0"
