@@ -50,6 +50,8 @@ impl DarkPalette {
 pub fn apply_title_bar_dark_mode(hwnd: &w::HWND, dark: bool) {
     let win_hwnd = WinHwnd(hwnd.ptr());
     let enabled: i32 = i32::from(dark);
+    // SAFETY: `win_hwnd` wraps a live window handle owned by `winsafe`, and `&raw const enabled`
+    // points to a valid stack-allocated `i32` whose byte size matches `size_of::<i32>()`.
     unsafe {
         if DwmSetWindowAttribute(
             win_hwnd,
@@ -76,6 +78,8 @@ pub fn apply_control_theme(hwnd: &w::HWND, subapp: Option<&str>) {
         Some(buf) => PCWSTR::from_raw(buf.as_ptr()),
         None => PCWSTR::null(),
     };
+    // SAFETY: `win_hwnd` is a valid Win32 control handle, and `pcw` is either null or borrows
+    // `wide`, a NUL-terminated UTF-16 buffer that outlives the `SetWindowTheme` call.
     unsafe {
         let _ = SetWindowTheme(win_hwnd, pcw, PCWSTR::null());
     }
@@ -87,6 +91,8 @@ pub fn apply_listview_dark_mode(list: &gui::ListView, dark: bool) {
         if let Some(header) = list.header() {
             apply_control_theme(header.hwnd(), Some("DarkMode_ItemsView"));
         }
+        // SAFETY: Sending standard `LVM_SET*COLOR` messages with plain `COLORREF` values to a live
+        // `SysListView32` control on the UI thread preserves all memory and handle invariants.
         unsafe {
             let _ = list.hwnd().SendMessage(msg::LvmSetBkColor {
                 color: Some(DARK_SURFACE),

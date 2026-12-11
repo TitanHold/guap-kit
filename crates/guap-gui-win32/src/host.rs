@@ -181,6 +181,8 @@ fn sync_listview_columns_and_rows(list: &gui::ListView, state: &RefCell<Win32Gri
         if count == 0 {
             break;
         }
+        // SAFETY: `list.hwnd()` is a live `SysListView32` handle on the UI thread; deleting column 0
+        // takes an integer index and borrows no external pointers.
         if unsafe { list.hwnd().SendMessage(msg::LvmDeleteColumn { index: 0 }) }.is_err() {
             break;
         }
@@ -240,6 +242,7 @@ pub fn run_win32_suite(
             | co::WS::MAXIMIZEBOX,
         class_icon: load_icon_safe(),
         class_bg_brush: if dark_mode {
+            // SAFETY: `palette` outlives `wnd.run_main`, so the non-owning `HBRUSH` handle remains valid.
             gui::Brush::Handle(unsafe { palette.bg_brush.raw_copy() })
         } else {
             gui::Brush::Color(co::COLOR::BTNFACE)
@@ -369,6 +372,8 @@ pub fn run_win32_suite(
         let filter_edit_c = filter_edit.clone();
         let status_c = status.clone();
         let state_c = state.clone();
+        // SAFETY: `palette` outlives the window message loop; copying the non-owning `HFONT` handle
+        // does not transfer ownership or double-free the `DeleteObjectGuard`.
         let mono_raw = palette.mono_font.as_ref().map(|f| unsafe { f.raw_copy() });
 
         wnd.on().wm_create(move |_| {
@@ -380,6 +385,8 @@ pub fn run_win32_suite(
             }
             apply_listview_dark_mode(&list_c, dark_mode);
             if let Some(hfont) = &mono_raw {
+                // SAFETY: `inspector_c` is a live `EDIT` child window and `hfont` references the
+                // `DarkPalette` GDI font kept alive for the lifetime of the window.
                 unsafe {
                     inspector_c.hwnd().SendMessage(msg::WmSetFont {
                         hfont: hfont.raw_copy(),
@@ -389,6 +396,7 @@ pub fn run_win32_suite(
             }
             let has_providers = !state_c.borrow().providers.is_empty();
             if has_providers {
+                // SAFETY: `LB_SETCURSEL` passes an integer index to a live `LISTBOX` handle.
                 let _ = unsafe { tool_list_c.hwnd().SendMessage(msg::LbSetCurSel { index: Some(0) }) };
             }
             sync_listview_columns_and_rows(&list_c, &state_c, &status_c);
@@ -409,6 +417,7 @@ pub fn run_win32_suite(
             if p.request == co::SIZE_R::MINIMIZED || p.client_area.cx <= 0 || p.client_area.cy <= 0 {
                 return Ok(());
             }
+            // SAFETY: Forwarding `WM_SIZE` value parameters to the live status bar control is memory-safe.
             unsafe {
                 status_c.hwnd().SendMessage(msg::WmSize {
                     request: p.request,
@@ -451,22 +460,30 @@ pub fn run_win32_suite(
 
     // Dark CTLCOLOR handlers
     if dark_mode {
+        // SAFETY: `palette` outlives the window message loop; `raw_copy()` yields non-owning
+        // `HBRUSH` handles required by `WM_CTLCOLOR*` without transferring GDI ownership.
         let bg_raw = unsafe { palette.bg_brush.raw_copy() };
+        // SAFETY: Same lifetime invariant as `bg_raw` above (`palette` outlives `wnd.run_main`).
         let surf_raw = unsafe { palette.surface_brush.raw_copy() };
         wnd.on().wm_ctl_color_static(move |p| {
             p.hdc.SetTextColor(DARK_HEADER_TEXT)?;
             p.hdc.SetBkColor(DARK_BG)?;
+            // SAFETY: Returning a non-owning copy of `bg_raw` satisfies Win32 `WM_CTLCOLORSTATIC`,
+            // which borrows the brush for painting without deleting it.
             Ok(unsafe { bg_raw.raw_copy() })
         });
+        // SAFETY: `palette` outlives the window message loop.
         let surf_raw2 = unsafe { palette.surface_brush.raw_copy() };
         wnd.on().wm_ctl_color_edit(move |p| {
             p.hdc.SetTextColor(DARK_TEXT)?;
             p.hdc.SetBkColor(DARK_SURFACE)?;
+            // SAFETY: Returning a non-owning copy of `surf_raw2` satisfies `WM_CTLCOLOREDIT`.
             Ok(unsafe { surf_raw2.raw_copy() })
         });
         wnd.on().wm_ctl_color_list_box(move |p| {
             p.hdc.SetTextColor(DARK_TEXT)?;
             p.hdc.SetBkColor(DARK_SURFACE)?;
+            // SAFETY: Returning a non-owning copy of `surf_raw` satisfies `WM_CTLCOLORLISTBOX`.
             Ok(unsafe { surf_raw.raw_copy() })
         });
     }
@@ -484,6 +501,8 @@ pub fn run_win32_suite(
                         .try_borrow()
                         .map(|st| st.cell_text(row_idx, col_idx))
                         .unwrap_or_default();
+                    // SAFETY: During synchronous `LVN_GETDISPINFO` handling when `LVIF_TEXT` is set,
+                    // ComCtl32 provides a valid writable `u16` buffer at non-null `ptr` of length `cch_max`.
                     let buf = unsafe { slice::from_raw_parts_mut(ptr, cch_max as usize) };
                     write_utf16_into_buf(&text, buf);
                 }
@@ -512,6 +531,7 @@ pub fn run_win32_suite(
         let list_c = list.clone();
         let inspector_c = inspector.clone();
         list.on().lvn_item_changed(move |_| {
+            // SAFETY: `LVM_GETNEXTITEM` passes integer flags to a live `SysListView32` handle.
             let sel = unsafe {
                 list_c.hwnd().SendMessage(msg::LvmGetNextItem {
                     initial_index: None,
@@ -538,6 +558,7 @@ pub fn run_win32_suite(
         let inspector_c = inspector.clone();
         let status_c = status.clone();
         tool_list.on().lbn_sel_change(move || {
+            // SAFETY: `LB_GETCURSEL` queries the integer selection index of a live `LISTBOX` control.
             let selected = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) };
             let changed = selected.is_some_and(|idx| state_c.borrow_mut().select_tool(idx as usize));
             if changed {
@@ -942,6 +963,7 @@ fn sync_cockpit_listview<H: SuiteWorkbenchHost>(
             if count == 0 {
                 break;
             }
+            // SAFETY: `list.hwnd()` is a live `SysListView32` handle; `LVM_DELETECOLUMN` takes an integer index.
             if unsafe { list.hwnd().SendMessage(msg::LvmDeleteColumn { index: 0 }) }.is_err() {
                 break;
             }
@@ -980,6 +1002,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
             | co::WS::MAXIMIZEBOX,
         class_icon: load_icon_safe(),
         class_bg_brush: if dark_mode {
+            // SAFETY: `palette` outlives `wnd.run_main`, keeping the non-owning `HBRUSH` valid.
             gui::Brush::Handle(unsafe { palette.bg_brush.raw_copy() })
         } else {
             gui::Brush::Color(co::COLOR::BTNFACE)
@@ -1117,6 +1140,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         let query_edit_c = query_edit.clone();
         let status_c = status.clone();
         let cockpit_c = cockpit.clone();
+        // SAFETY: `palette` outlives the cockpit message loop; `raw_copy()` does not transfer ownership.
         let mono_raw = palette.mono_font.as_ref().map(|f| unsafe { f.raw_copy() });
 
         wnd.on().wm_create(move |_| {
@@ -1128,6 +1152,8 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
             }
             apply_listview_dark_mode(&list_c, dark_mode);
             if let Some(ref f) = mono_raw {
+                // SAFETY: `list_c` and `inspector_c` are live child controls and `f` borrows the
+                // GDI font owned by `palette` for the lifetime of the window.
                 unsafe {
                     list_c.hwnd().SendMessage(msg::WmSetFont {
                         hfont: f.raw_copy(),
@@ -1140,6 +1166,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
                 }
             }
             if !tool_labels.is_empty() {
+                // SAFETY: `LB_SETCURSEL` passes an integer index to a live `LISTBOX` handle.
                 let _ = unsafe { tool_list_c.hwnd().SendMessage(msg::LbSetCurSel { index: Some(0) }) };
             }
             sync_cockpit_listview(&list_c, &cockpit_c, &status_c, true);
@@ -1158,6 +1185,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
             if p.request == co::SIZE_R::MINIMIZED || p.client_area.cx <= 0 || p.client_area.cy <= 0 {
                 return Ok(());
             }
+            // SAFETY: Forwarding `WM_SIZE` value parameters to the live status bar control is memory-safe.
             unsafe {
                 status_c.hwnd().SendMessage(msg::WmSize {
                     request: p.request,
@@ -1199,22 +1227,28 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
     }
 
     if dark_mode {
+        // SAFETY: `palette` outlives the cockpit message loop; `raw_copy()` yields non-owning handles.
         let bg_raw = unsafe { palette.bg_brush.raw_copy() };
+        // SAFETY: `palette` outlives the cockpit message loop.
         let surf_raw = unsafe { palette.surface_brush.raw_copy() };
         wnd.on().wm_ctl_color_static(move |p| {
             p.hdc.SetTextColor(DARK_HEADER_TEXT)?;
             p.hdc.SetBkColor(DARK_BG)?;
+            // SAFETY: Returning a non-owning `HBRUSH` copy satisfies `WM_CTLCOLORSTATIC`.
             Ok(unsafe { bg_raw.raw_copy() })
         });
+        // SAFETY: `palette` outlives the cockpit message loop.
         let surf_raw2 = unsafe { palette.surface_brush.raw_copy() };
         wnd.on().wm_ctl_color_edit(move |p| {
             p.hdc.SetTextColor(DARK_TEXT)?;
             p.hdc.SetBkColor(DARK_SURFACE)?;
+            // SAFETY: Returning a non-owning `HBRUSH` copy satisfies `WM_CTLCOLOREDIT`.
             Ok(unsafe { surf_raw2.raw_copy() })
         });
         wnd.on().wm_ctl_color_list_box(move |p| {
             p.hdc.SetTextColor(DARK_TEXT)?;
             p.hdc.SetBkColor(DARK_SURFACE)?;
+            // SAFETY: Returning a non-owning `HBRUSH` copy satisfies `WM_CTLCOLORLISTBOX`.
             Ok(unsafe { surf_raw.raw_copy() })
         });
     }
@@ -1237,6 +1271,8 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
                             row.cells.get(col_idx).map(|c| c.format_human(col_def.col_type))
                         })
                         .unwrap_or_default();
+                    // SAFETY: During synchronous `LVN_GETDISPINFO` handling when `LVIF_TEXT` is set,
+                    // ComCtl32 supplies a valid writable `u16` buffer at non-null `ptr` of length `cch_max`.
                     let buf = unsafe { slice::from_raw_parts_mut(ptr, cch_max as usize) };
                     write_utf16_into_buf(&text, buf);
                 }
@@ -1250,6 +1286,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         let list_c = list.clone();
         let inspector_c = inspector.clone();
         list.on().lvn_item_changed(move |_| {
+            // SAFETY: `LVM_GETNEXTITEM` passes integer flags to a live `SysListView32` handle.
             let sel = unsafe {
                 list_c.hwnd().SendMessage(msg::LvmGetNextItem {
                     initial_index: None,
@@ -1274,6 +1311,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         let inspector_c = inspector.clone();
         let status_c = status.clone();
         tool_list.on().lbn_sel_change(move || {
+            // SAFETY: `LB_GETCURSEL` queries the integer selection index of a live `LISTBOX` control.
             let selected = unsafe { tool_list_c.hwnd().SendMessage(msg::LbGetCurSel {}) };
             if let Some(idx) = selected
                 && let Some(tool_id) = tool_ids.get(idx as usize)

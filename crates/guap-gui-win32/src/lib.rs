@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Reusable Win32 virtual `SysListView32` table host and headless grid state.
 //!
 //! # Features & Common-Controls v6 Manifest Requirement
