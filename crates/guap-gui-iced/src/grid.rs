@@ -288,10 +288,11 @@ impl IcedDataGrid {
             return;
         };
 
+        let safe_stem = guap_table::sanitize_export_filename_stem(provider.tool_id());
+        let default_name = format!("{safe_stem}.{}", fmt.extension());
         let target_path = if let Some(dir) = &self.export_dir {
-            dir.join(format!("{}.{}", provider.tool_id(), fmt.extension()))
+            dir.join(&default_name)
         } else {
-            let default_name = format!("{}.{}", provider.tool_id(), fmt.extension());
             match rfd::FileDialog::new().set_file_name(&default_name).save_file() {
                 Some(path) => path,
                 None => {
