@@ -384,10 +384,11 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
             }
             CockpitMessage::RunRunbook(runbook_id) => {
                 self.runbook_dashboard_open = false;
-                if !self.state.selected_tool.is_empty() {
-                    let _ = self.refresh_active_tool();
+                self.state.selected_tool = format!("runbook:{runbook_id}");
+                if self.refresh_active_tool().is_ok() {
+                    self.state.status_banner =
+                        Some(format!("Runbook '{runbook_id}' executed — inspect results in Zone 4"));
                 }
-                self.state.status_banner = Some(format!("Runbook '{runbook_id}' executed — inspect results in Zone 4"));
             }
             CockpitMessage::DiagnoseRunbookWithAi(runbook_id) => {
                 if matches!(self.state.mode, GuapShellMode::FlagshipAppliance) {
@@ -515,7 +516,8 @@ impl<H: SuiteWorkbenchHost> IcedCockpitApp<H> {
             return;
         };
 
-        let default_name = format!("{}.{}", snapshot.tool_id, fmt.extension());
+        let safe_stem = guap_table::sanitize_export_filename_stem(&snapshot.tool_id);
+        let default_name = format!("{safe_stem}.{}", fmt.extension());
         let target_path = if let Some(dir) = &self.export_dir {
             dir.join(&default_name)
         } else {
@@ -1966,5 +1968,120 @@ mod tests {
             path: "evidence.E01".to_string(),
         };
         assert_eq!(app.profile_badge_label(), "Profile: Offline Target");
+    }
+
+    #[test]
+    fn run_runbook_selects_runbook_tool_gates_banner_and_sanitizes_export_stem() {
+        struct RunbookTestHost {
+            fail_runbook: bool,
+        }
+
+        impl SuiteWorkbenchHost for RunbookTestHost {
+            fn suite_id(&self) -> &'static str {
+                "guap"
+            }
+
+            fn display_title(&self) -> &'static str {
+                "GUAP Flagship"
+            }
+
+            fn default_posture(&self) -> UiPolicyPosture {
+                UiPolicyPosture::ReadOnlyOnly
+            }
+
+            fn domain_tree(&self) -> Vec<DomainCategoryNode> {
+                vec![DomainCategoryNode {
+                    category_id: "tools".to_string(),
+                    label: "Tools".to_string(),
+                    tools: vec![DomainToolEntry {
+                        tool_id: "ads_scan".to_string(),
+                        label: "ADS Scan".to_string(),
+                        is_mutating: false,
+                        target_mode_label: "Dual".to_string(),
+                    }],
+                }]
+            }
+
+            fn execute_readonly_table(
+                &self,
+                tool_id: &str,
+                _query: &GuapQuery,
+                _target: &TargetEnvironment,
+            ) -> Result<TableSnapshot, String> {
+                if tool_id.starts_with("runbook:") && self.fail_runbook {
+                    return Err(format!("runbook execution failed for {tool_id}"));
+                }
+                let schema = TableSchema::new(
+                    tool_id,
+                    "Runbook Results",
+                    vec![ColumnDef::new("step", "Step", ColumnType::Text)],
+                );
+                Ok(TableSnapshot {
+                    tool_id: tool_id.to_string(),
+                    data: TableData {
+                        schema,
+                        rows: vec![Row::new(1, vec![CellValue::Text("ok".to_string())])],
+                        total_rows: 1,
+                    },
+                    cli_preview: format!("guap {tool_id}"),
+                    custody_root_sha256: Some("abc123".to_string()),
+                })
+            }
+
+            fn build_cli_preview(&self, tool_id: &str, _query: &GuapQuery, _target: &TargetEnvironment) -> String {
+                format!("guap {tool_id}")
+            }
+
+            fn parse_cli_into_state(&mut self, _raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
+                Err("unused".to_string())
+            }
+
+            fn stage_mutating_action(&self, _tool_id: &str, _args_json: &str) -> Result<ApprovalCardViewModel, String> {
+                Err("unused".to_string())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ok_app = IcedCockpitApp::new(
+            RunbookTestHost { fail_runbook: false },
+            GuapShellMode::FlagshipAppliance,
+        )
+        .with_export_dir(tmp.path());
+        assert_eq!(ok_app.state().selected_tool, "ads_scan");
+
+        let _ = ok_app.update(CockpitMessage::RunRunbook("health_and_security_posture".to_string()));
+        assert!(!ok_app.is_runbook_dashboard_open());
+        assert_eq!(ok_app.state().selected_tool, "runbook:health_and_security_posture");
+        assert_eq!(
+            ok_app.state().current_snapshot.as_ref().map(|s| s.tool_id.as_str()),
+            Some("runbook:health_and_security_posture")
+        );
+        assert!(
+            ok_app
+                .state()
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains("executed"))
+        );
+
+        // Exporting a runbook snapshot sanitizes ':' to '_'
+        let _ = ok_app.update(CockpitMessage::ExportTable(ExportFormat::Csv));
+        assert!(tmp.path().join("runbook_health_and_security_posture.csv").is_file());
+        assert!(
+            tmp.path()
+                .join("runbook_health_and_security_posture.csv.custody.json")
+                .is_file()
+        );
+
+        // Failure in runbook execution preserves error banner and does NOT set "executed"
+        let mut err_app = IcedCockpitApp::new(RunbookTestHost { fail_runbook: true }, GuapShellMode::FlagshipAppliance);
+        let _ = err_app.update(CockpitMessage::RunRunbook("broken_rb".to_string()));
+        assert_eq!(err_app.state().selected_tool, "runbook:broken_rb");
+        let banner = err_app.state().status_banner.as_deref().unwrap_or_default();
+        assert!(
+            banner.contains("runbook execution failed"),
+            "unexpected banner: {banner}"
+        );
+        assert!(!banner.contains("executed"));
     }
 }

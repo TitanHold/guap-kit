@@ -193,6 +193,13 @@ impl RollbackStore {
                     McpToolError::ExecutionFailed(format!("failed reading rollback snapshot '{snapshot_id}': {e}"))
                 })?;
                 let snapshot: RollbackSnapshot = serde_json::from_slice(&bytes)?;
+                if snapshot.snapshot_id != snapshot_id {
+                    return Err(McpToolError::ExecutionFailed(format!(
+                        "rollback snapshot ID mismatch in '{}': expected '{snapshot_id}', found '{}'",
+                        path.display(),
+                        snapshot.snapshot_id
+                    )));
+                }
                 guard.insert(snapshot.snapshot_id.clone(), snapshot.clone());
                 return Ok(Some(snapshot));
             }
@@ -309,9 +316,18 @@ fn write_file_atomic(dir: &Path, dst: &Path, snapshot_id: &str, bytes: &[u8]) ->
     }
 
     if let Err(err) = fs::rename(&tmp_path, dst) {
-        // On Windows, `fs::rename` fails when `dst` already exists.
-        if dst.exists() && fs::remove_file(dst).is_ok() && fs::rename(&tmp_path, dst).is_ok() {
-            return Ok(());
+        // `std::fs::rename` replaces existing destinations atomically on both POSIX and Windows
+        // (`MOVEFILE_REPLACE_EXISTING`). Only fall back if the underlying filesystem explicitly
+        // rejects overwriting an existing destination.
+        if err.kind() == std::io::ErrorKind::AlreadyExists && dst.exists() {
+            let bak_path = dir.join(format!(".{snapshot_id}.{}.{seq}.bak", std::process::id()));
+            if fs::rename(dst, &bak_path).is_ok() {
+                if fs::rename(&tmp_path, dst).is_ok() {
+                    let _ = fs::remove_file(&bak_path);
+                    return Ok(());
+                }
+                let _ = fs::rename(&bak_path, dst);
+            }
         }
         let _ = fs::remove_file(&tmp_path);
         return Err(McpToolError::ExecutionFailed(format!(
@@ -476,5 +492,46 @@ mod tests {
         let _store2 = RollbackStore::with_dir(&existing_dir).unwrap();
         let tightened = fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(tightened, 0o700);
+    }
+
+    #[test]
+    fn rollback_store_get_rejects_snapshot_id_mismatch_and_record_overwrites_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RollbackStore::with_dir(tmp.path()).unwrap();
+
+        // Write a receipt whose on-disk snapshot_id differs from the filename stem
+        let mismatched =
+            RollbackSnapshot::new("act", "tgt", json!({ "v": 1 }), "hint", true).with_snapshot_id("rb-spoofed");
+        let spoof_path = tmp.path().join("rb-expected.rollback.json");
+        fs::write(&spoof_path, serde_json::to_vec_pretty(&mismatched).unwrap()).unwrap();
+
+        let err = store.get("rb-expected").unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+        // Mismatched entry must not be cached under either key
+        assert!(store.list().unwrap().is_empty());
+
+        // Overwriting an existing snapshot via record() succeeds cleanly and leaves no .tmp/.bak files
+        let first = RollbackSnapshot::new("svc", "Spooler", json!({ "gen": 1 }), "restore 1", true)
+            .with_snapshot_id("rb-overwrite");
+        store.record(first).unwrap();
+
+        let updated = RollbackSnapshot::new("svc", "Spooler", json!({ "gen": 2 }), "restore 2", true)
+            .with_snapshot_id("rb-overwrite");
+        store.record(updated.clone()).unwrap();
+
+        assert_eq!(store.get("rb-overwrite").unwrap(), Some(updated.clone()));
+        let reloaded = RollbackStore::with_dir(tmp.path()).unwrap();
+        assert_eq!(reloaded.get("rb-overwrite").unwrap(), Some(updated));
+
+        let leftover_temps: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "unexpected leftover temp files: {leftover_temps:?}"
+        );
     }
 }

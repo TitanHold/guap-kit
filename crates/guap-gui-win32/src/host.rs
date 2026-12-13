@@ -37,11 +37,35 @@ const IDM_HELP_ABOUT: u16 = 4001;
 const IDM_ACTION_BASE: u16 = 10_000;
 const MAX_ACTION_MENU_ITEMS: usize = 50_000;
 
-fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU> {
-    let menu = w::HMENU::CreateMenu()?;
+struct OwnedMenu(w::HMENU);
 
-    let file_m = w::HMENU::CreatePopupMenu()?;
-    file_m.append_item(&[
+impl OwnedMenu {
+    fn new(hmenu: w::HMENU) -> Self {
+        Self(hmenu)
+    }
+
+    fn as_hmenu(&self) -> &w::HMENU {
+        &self.0
+    }
+
+    fn into_raw(mut self) -> w::HMENU {
+        std::mem::replace(&mut self.0, w::HMENU::INVALID)
+    }
+}
+
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if self.0 != w::HMENU::NULL && self.0 != w::HMENU::INVALID {
+            let _ = self.0.DestroyMenu();
+        }
+    }
+}
+
+fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<OwnedMenu> {
+    let menu = OwnedMenu::new(w::HMENU::CreateMenu()?);
+
+    let file_m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
+    file_m.as_hmenu().append_item(&[
         w::MenuItem::Entry {
             cmd_id: IDM_EXPORT_CSV,
             text: "Export &CSV...",
@@ -77,8 +101,8 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU>
         },
     ])?;
 
-    let view_m = w::HMENU::CreatePopupMenu()?;
-    view_m.append_item(&[
+    let view_m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
+    view_m.as_hmenu().append_item(&[
         w::MenuItem::Entry {
             cmd_id: IDM_VIEW_REFRESH,
             text: "&Refresh",
@@ -93,19 +117,8 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU>
         },
     ])?;
 
-    let mut top_items = vec![
-        w::MenuItem::Submenu {
-            submenu: &file_m,
-            text: "&File",
-        },
-        w::MenuItem::Submenu {
-            submenu: &view_m,
-            text: "&View",
-        },
-    ];
-
     let actions_m = if !actions.is_empty() {
-        let m = w::HMENU::CreatePopupMenu()?;
+        let m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
         for (idx, action) in actions.iter().take(MAX_ACTION_MENU_ITEMS).enumerate() {
             let badge = match action.risk_level() {
                 ActionRiskLevel::ReadOnly => "[ReadOnly]",
@@ -113,7 +126,7 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU>
                 ActionRiskLevel::PrivilegedMutating => "[Privileged]",
             };
             let label = format!("{} {}", badge, action.command_id());
-            m.append_item(&[w::MenuItem::Entry {
+            m.as_hmenu().append_item(&[w::MenuItem::Entry {
                 cmd_id: IDM_ACTION_BASE + (idx as u16),
                 text: &label,
             }])?;
@@ -122,24 +135,39 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<w::HMENU>
     } else {
         None
     };
-    if let Some(ref m) = actions_m {
-        top_items.push(w::MenuItem::Submenu {
-            submenu: m,
-            text: "&Actions",
-        });
-    }
 
-    let help_m = w::HMENU::CreatePopupMenu()?;
-    help_m.append_item(&[w::MenuItem::Entry {
+    let help_m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
+    help_m.as_hmenu().append_item(&[w::MenuItem::Entry {
         cmd_id: IDM_HELP_ABOUT,
         text: "&About...",
     }])?;
-    top_items.push(w::MenuItem::Submenu {
-        submenu: &help_m,
-        text: "&Help",
-    });
 
-    menu.append_item(&top_items)?;
+    menu.as_hmenu().append_item(&[w::MenuItem::Submenu {
+        submenu: file_m.as_hmenu(),
+        text: "&File",
+    }])?;
+    let _ = file_m.into_raw();
+
+    menu.as_hmenu().append_item(&[w::MenuItem::Submenu {
+        submenu: view_m.as_hmenu(),
+        text: "&View",
+    }])?;
+    let _ = view_m.into_raw();
+
+    if let Some(m) = actions_m {
+        menu.as_hmenu().append_item(&[w::MenuItem::Submenu {
+            submenu: m.as_hmenu(),
+            text: "&Actions",
+        }])?;
+        let _ = m.into_raw();
+    }
+
+    menu.as_hmenu().append_item(&[w::MenuItem::Submenu {
+        submenu: help_m.as_hmenu(),
+        text: "&Help",
+    }])?;
+    let _ = help_m.into_raw();
+
     Ok(menu)
 }
 
@@ -247,7 +275,7 @@ pub fn run_win32_suite(
         } else {
             gui::Brush::Color(co::COLOR::BTNFACE)
         },
-        menu: hmenu,
+        menu: hmenu.into_raw(),
         ..Default::default()
     });
 
@@ -647,7 +675,8 @@ pub fn run_win32_suite(
                 st.default_export_dir.clone(),
             )
         };
-        let default_name = format!("{tool_id}.{}", fmt.extension());
+        let safe_stem = guap_table::sanitize_export_filename_stem(&tool_id);
+        let default_name = format!("{safe_stem}.{}", fmt.extension());
         if let Ok(Some(path)) = pick_save_export(wnd_ref.hwnd(), &default_name, fmt, default_dir.as_deref()) {
             // Evaluate export_to_path in an inner scope so the Ref<Win32GridState> drops
             // BEFORE any modal MessageBox or StatusBar Win32 message call.
@@ -1007,7 +1036,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
         } else {
             gui::Brush::Color(co::COLOR::BTNFACE)
         },
-        menu: hmenu,
+        menu: hmenu.into_raw(),
         ..Default::default()
     });
 
@@ -1404,7 +1433,9 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
             let Some(tool_id) = tool_id_opt else {
                 return Ok(());
             };
-            if let Ok(Some(path)) = pick_save_export(wnd_c.hwnd(), &tool_id, fmt, None) {
+            let safe_stem = guap_table::sanitize_export_filename_stem(&tool_id);
+            let default_name = format!("{safe_stem}.{}", fmt.extension());
+            if let Ok(Some(path)) = pick_save_export(wnd_c.hwnd(), &default_name, fmt, None) {
                 let export_result = cockpit_c.borrow_mut().export_snapshot_to_path(&path, fmt);
                 match export_result {
                     Ok(_) => {

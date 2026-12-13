@@ -1,12 +1,13 @@
 use chrono::{TimeZone, Utc};
 use guap_export::{
-    CustodyLeaf, CustodyManifest, CustodyVerifyMode, ExportFormat, ExportOptions, build_custody_manifest,
-    compute_merkle_root_sha256, compute_merkle_root_sha512, compute_metadata_merkle_root_sha256, custody_sidecar_path,
-    encode_hex_lower, escape_markdown_title, export_table, hash_file_streaming, neutralize_spreadsheet_cell,
-    sha256_hex, sha512_hex, try_build_custody_manifest, verify_custody_manifest, verify_custody_manifest_strict,
+    CustodyLeaf, CustodyManifest, CustodyVerifyMode, EdgeCaseFlag, ExportFormat, ExportOptions, MountVerification,
+    build_custody_manifest, compute_manifest_envelope_sha256, compute_merkle_root_sha256, compute_merkle_root_sha512,
+    compute_metadata_merkle_root_sha256, custody_sidecar_path, encode_hex_lower, escape_markdown_cell,
+    escape_markdown_title, export_table, hash_file_streaming, neutralize_spreadsheet_cell, sha256_hex, sha512_hex,
+    try_build_custody_manifest, verify_custody_manifest, verify_custody_manifest_strict,
     verify_custody_manifest_with_mode, write_custody_manifest_json, write_table_export,
 };
-use guap_table::{CellValue, ColumnDef, ColumnType, Row, TableData, TableSchema};
+use guap_table::{CellValue, ColumnDef, ColumnType, Row, TableData, TableSchema, TargetProfile};
 use sha2::{Digest, Sha256, Sha512};
 
 fn sample_table() -> TableData {
@@ -156,9 +157,15 @@ fn markdown_escapes_pipes_newlines_and_titles() {
         String::from_utf8(export_table(&table, ExportFormat::Markdown, &ExportOptions::default()).unwrap()).unwrap();
     assert!(md.starts_with("# Export &lt;Test&gt; &amp; \"Verify\"\n\n"));
     assert!(md.contains("| ---: | :--- | ---: | :--- |"));
-    assert!(md.contains("'+cmd|a|b") || md.contains("+cmd\\|a\\|b\t<br><script>"));
+    assert!(md.contains("+cmd\\|a\\|b\t<br>&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!md.contains("<script>"));
     assert!(md.contains("\\|"));
     assert!(md.contains("<br>"));
+
+    assert_eq!(
+        escape_markdown_cell("a & b <tag> [link](url) `code` | c\\d\r\nline2\rline3\n"),
+        "a &amp; b &lt;tag&gt; \\[link\\](url) \\`code\\` \\| c\\\\d<br>line2<br>line3<br>"
+    );
 
     // Title override with newline + HTML + heading injection stays safely on one escaped line
     let opts = ExportOptions {
@@ -356,15 +363,18 @@ fn verify_custody_manifest_accepts_valid_and_detects_metadata_tampering() {
     assert!(strip_err.to_string().contains("stripped"));
     assert!(verify_custody_manifest_strict(&stripped_v2).is_err());
 
-    // Genuine legacy v1 manifests (neither custody_version nor metadata_merkle_root_sha256)
-    // still verify in default CompatV1 mode, but are rejected in StrictV2 mode.
+    // Genuine legacy v1 manifests (neither custody_version, metadata_merkle_root_sha256,
+    // nor manifest_envelope_sha256) still verify in default CompatV1 mode,
+    // but are rejected in StrictV2 mode.
     let mut legacy_json = serde_json::to_value(&manifest).unwrap();
     let legacy_obj = legacy_json.as_object_mut().unwrap();
     legacy_obj.remove("metadata_merkle_root_sha256");
     legacy_obj.remove("custody_version");
+    legacy_obj.remove("manifest_envelope_sha256");
     let legacy: CustodyManifest = serde_json::from_value(legacy_json).unwrap();
     assert!(legacy.metadata_merkle_root_sha256.is_none());
     assert!(legacy.custody_version.is_none());
+    assert!(legacy.manifest_envelope_sha256.is_none());
     verify_custody_manifest(&legacy).unwrap();
     verify_custody_manifest_with_mode(&legacy, CustodyVerifyMode::CompatV1).unwrap();
     assert!(verify_custody_manifest_strict(&legacy).is_err());
@@ -453,6 +463,72 @@ fn verify_custody_manifest_accepts_valid_and_detects_metadata_tampering() {
         compute_metadata_merkle_root_sha256(&[leaf_pipe_a]),
         compute_metadata_merkle_root_sha256(&[leaf_pipe_b])
     );
+
+    // 10. Envelope seal detects tampering of target_profile, mount_verification, edge_case_flags,
+    // parent_manifest_sha256, and stripping manifest_envelope_sha256
+    let mut sealed = manifest.clone();
+    sealed.target_profile = TargetProfile::UsbForensics;
+    sealed.mount_verification = Some(MountVerification {
+        block_device: "/dev/sdb1".to_string(),
+        fs_type: "ntfs".to_string(),
+        mount_flags: vec!["ro".to_string(), "noatime".to_string()],
+        is_read_only_verified: true,
+    });
+    sealed.edge_case_flags = vec![EdgeCaseFlag::SystemHiveMissing];
+    sealed.chain_from_parent(&manifest);
+    assert_eq!(
+        sealed.manifest_envelope_sha256.as_deref(),
+        Some(compute_manifest_envelope_sha256(&sealed).as_str())
+    );
+    verify_custody_manifest(&sealed).unwrap();
+    verify_custody_manifest_strict(&sealed).unwrap();
+
+    // Tamper target_profile
+    let mut m = sealed.clone();
+    m.target_profile = TargetProfile::LiveHost;
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("manifest_envelope_sha256 mismatch"));
+
+    // Tamper mount_verification.is_read_only_verified
+    let mut m = sealed.clone();
+    m.mount_verification.as_mut().unwrap().is_read_only_verified = false;
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("manifest_envelope_sha256 mismatch"));
+
+    // Tamper edge_case_flags
+    let mut m = sealed.clone();
+    m.edge_case_flags.push(EdgeCaseFlag::VolumeEncrypted);
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("manifest_envelope_sha256 mismatch"));
+
+    // Tamper parent_manifest_sha256
+    let mut m = sealed.clone();
+    m.parent_manifest_sha256 = Some(sha256_hex(b"forged-parent"));
+    let err = verify_custody_manifest(&m).unwrap_err();
+    assert!(err.to_string().contains("manifest_envelope_sha256 mismatch"));
+
+    // Strip manifest_envelope_sha256 on v2 manifest -> fails in both CompatV1 and StrictV2
+    let mut m = sealed.clone();
+    m.manifest_envelope_sha256 = None;
+    let strip_env_err = verify_custody_manifest(&m).unwrap_err();
+    assert!(strip_env_err.to_string().contains("manifest_envelope_sha256 stripped"));
+    assert!(verify_custody_manifest_strict(&m).is_err());
+
+    // write_custody_manifest_json auto-seals v2 manifests whose metadata fields were mutated before writing
+    let tmp = tempfile::tempdir().unwrap();
+    let written_path = tmp.path().join("auto_sealed.custody.json");
+    let mut post_mutated = manifest;
+    post_mutated.target_profile = TargetProfile::UsbForensics;
+    post_mutated.edge_case_flags = vec![EdgeCaseFlag::HibernationActive];
+    post_mutated.mount_verification = Some(MountVerification {
+        block_device: "/dev/nvme0n1p1".to_string(),
+        fs_type: "ext4".to_string(),
+        mount_flags: vec!["ro".to_string()],
+        is_read_only_verified: true,
+    });
+    write_custody_manifest_json(&post_mutated, &written_path).unwrap();
+    let reloaded: CustodyManifest = serde_json::from_slice(&std::fs::read(&written_path).unwrap()).unwrap();
+    verify_custody_manifest_strict(&reloaded).unwrap();
 }
 
 #[test]

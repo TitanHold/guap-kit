@@ -11,6 +11,12 @@ pub fn escape_markdown_cell(raw: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '`' => out.push_str("\\`"),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();

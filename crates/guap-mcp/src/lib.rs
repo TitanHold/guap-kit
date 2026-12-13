@@ -5,7 +5,7 @@ pub mod schema;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use guap_table::{
@@ -93,7 +93,7 @@ impl PolicyGate {
     pub fn new_forensic_locked(protected_roots: Vec<PathBuf>) -> Self {
         let canonicalized = protected_roots
             .into_iter()
-            .map(|p| canonicalize_or_normalize(&p))
+            .map(|p| normalize_protected_root(&p))
             .collect();
         Self {
             mode: PolicyMode::ReadOnlyOnly,
@@ -113,7 +113,7 @@ impl PolicyGate {
 
     /// Replaces the protected evidence roots after normalizing each path.
     pub fn with_protected_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        self.protected_roots = roots.into_iter().map(|p| canonicalize_or_normalize(&p)).collect();
+        self.protected_roots = roots.into_iter().map(|p| normalize_protected_root(&p)).collect();
         self
     }
 
@@ -147,10 +147,9 @@ impl PolicyGate {
 
     /// Returns true if `path` resolves inside any configured protected evidence root.
     pub fn is_protected_path(&self, path: &Path) -> bool {
-        let canonical_target = canonicalize_or_normalize(path);
         self.protected_roots
             .iter()
-            .any(|prot| canonical_target.starts_with(prot))
+            .any(|prot| guap_table::is_inside_root(path, prot))
     }
 
     /// Verifies that none of `target_paths` write into a protected evidence root while locked.
@@ -193,47 +192,12 @@ impl PolicyGate {
     }
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+fn normalize_protected_root(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        guap_table::path_guard::canonicalize_or_normalize(path)
     }
-
-    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if let Ok(canon_base) = std::fs::canonicalize(p) {
-            let mut out = canon_base;
-            for comp in suffix_rev.into_iter().rev() {
-                match comp {
-                    Component::Normal(s) => out.push(s),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        out.pop();
-                    }
-                    Component::RootDir | Component::Prefix(_) => {}
-                }
-            }
-            return out;
-        }
-        let Some(name) = p.file_name() else {
-            break;
-        };
-        suffix_rev.push(Component::Normal(name));
-        cur = p.parent();
-    }
-
-    // Fallback: purely lexical normalization if no existing ancestor exists.
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
 }
 
 #[derive(Debug, Error)]
@@ -1425,5 +1389,66 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(allowed["result"]["isError"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn policy_gate_blocks_parent_dir_traversal_over_symlinked_protected_root() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_protected = temp.path().join("protected_evidence");
+        let custody_root = temp.path().join("custody_out");
+        let safe_outside = temp.path().join("safe_outside");
+        std::fs::create_dir_all(&real_protected).unwrap();
+        std::fs::create_dir_all(&custody_root).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+
+        let symlinked_protected_root = temp.path().join("symlinked_protected_root");
+        symlink(&real_protected, &symlinked_protected_root).unwrap();
+
+        let gate = PolicyGate::new_forensic_locked(vec![real_protected.clone()]);
+        let traversal = custody_root
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("symlinked_protected_root")
+            .join("file");
+
+        assert!(gate.is_protected_path(&traversal));
+        let err = gate
+            .validate_execution(&GuapToolTargetMetadata::default(), std::slice::from_ref(&traversal))
+            .unwrap_err();
+        assert_eq!(err.code, JsonRpcError::POLICY_DENIED);
+
+        // Also enforce via full McpServerRegistry dispatch
+        let mut reg = McpServerRegistry::new_forensic_locked(vec![real_protected]);
+        reg.register_action(Arc::new(ExportPathTestAction));
+        let blocked = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_table",
+                    "arguments": {
+                        "path": safe_outside.to_string_lossy(),
+                        "output_path": traversal.to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(blocked["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+        // Traversal to unrelated directory outside protected root succeeds
+        let outside = custody_root
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("safe_outside")
+            .join("report.csv");
+        assert!(!gate.is_protected_path(&outside));
+        gate.validate_execution(&GuapToolTargetMetadata::default(), &[outside])
+            .unwrap();
     }
 }

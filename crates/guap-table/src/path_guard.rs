@@ -1,0 +1,297 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// Resolves `path` to its canonical path when it exists, or normalizes `..` / `.`
+/// relative to the deepest existing canonical ancestor while resolving any existing
+/// symlinks encountered after `..` traversal.
+pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+        if let Ok(canon_base) = fs::canonicalize(probe) {
+            let mut out = canon_base;
+            for comp in suffix_rev.into_iter().rev() {
+                match comp {
+                    Component::Normal(s) => {
+                        out.push(s);
+                        if let Ok(canon) = fs::canonicalize(&out) {
+                            out = canon;
+                        }
+                    }
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(last) = p.components().next_back() else {
+            break;
+        };
+        match last {
+            Component::Normal(_) | Component::ParentDir | Component::CurDir => {
+                suffix_rev.push(last);
+                cur = p.parent();
+            }
+            Component::RootDir | Component::Prefix(_) => break,
+        }
+    }
+
+    // Fallback: purely lexical normalization if no existing ancestor exists.
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Returns `true` if `candidate` resolves inside (or equal to) `root` after
+/// deepest-existing-ancestor canonicalization, `..` (`ParentDir`) normalization,
+/// and symlink resolution.
+pub fn is_inside_root(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    let canon_root = canonicalize_or_normalize(root);
+    if canon_root.as_os_str().is_empty() {
+        return false;
+    }
+    let canon_candidate = canonicalize_or_normalize(candidate);
+    path_starts_with(&canon_candidate, &canon_root)
+}
+
+/// Sanitizes an export filename stem by replacing reserved path/filename
+/// characters (`:`, `/`, `\`, `*`, `?`, `"`, `<`, `>`, `|`) and ASCII control
+/// characters with `'_'`, returning `"export"` if empty or dots-only.
+pub fn sanitize_export_filename_stem(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_ascii_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        "export".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Component-wise prefix check.
+///
+/// On Windows, `fs::canonicalize` returns verbatim (`\\?\`) paths with on-disk casing,
+/// while the lexical fallback keeps whatever the caller typed. Both sides are therefore
+/// reduced to a non-verbatim form and compared case-insensitively so a differently cased
+/// or differently prefixed path cannot slip past write-separation checks.
+#[cfg(windows)]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    let cand = windows_comparable_components(candidate);
+    let root = windows_comparable_components(root);
+    cand.len() >= root.len() && cand[..root.len()] == root[..]
+}
+
+#[cfg(not(windows))]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+#[cfg(windows)]
+fn windows_comparable_components(path: &Path) -> Vec<String> {
+    let raw = path.as_os_str().to_string_lossy();
+    let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    Path::new(&plain)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_inside_root_handles_nested_nonexistent_subdirs_and_parent_dir_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_root = tmp.path().join("custody");
+        let sibling_root = tmp.path().join("evidence_other");
+        fs::create_dir_all(&evidence_root).unwrap();
+        fs::create_dir_all(&custody_root).unwrap();
+        fs::create_dir_all(&sibling_root).unwrap();
+
+        // Exact root and nested nonexistent subdirs inside existing root
+        assert!(is_inside_root(&evidence_root, &evidence_root));
+        assert!(is_inside_root(
+            &evidence_root.join("nested").join("deep").join("report.csv"),
+            &evidence_root
+        ));
+
+        // Traversal through nonexistent intermediate into evidence_root
+        assert!(is_inside_root(
+            &custody_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("evidence")
+                .join("sub")
+                .join("leak.csv"),
+            &evidence_root
+        ));
+
+        // Traversal out of evidence_root to custody_root is allowed (not inside root)
+        assert!(!is_inside_root(
+            &evidence_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("custody")
+                .join("report.csv"),
+            &evidence_root
+        ));
+
+        // Sibling directory sharing prefix and normal custody dir are outside root
+        assert!(!is_inside_root(&sibling_root.join("report.csv"), &evidence_root));
+        assert!(!is_inside_root(&custody_root.join("report.csv"), &evidence_root));
+
+        // Empty paths never match
+        assert!(!is_inside_root(Path::new(""), &evidence_root));
+        assert!(!is_inside_root(&evidence_root, Path::new("")));
+
+        // Lexical fallback when neither root nor candidate has an existing ancestor
+        // (Windows drive-letter syntax only parses as a path prefix on Windows).
+        #[cfg(windows)]
+        assert_windows_lexical_fallback();
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_lexical_fallback() {
+        let synth_root = Path::new("Z:\\nonexistent_usb_mount\\evidence");
+        assert!(is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\custody\\..\\evidence\\sub\\out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\evidence\\..\\custody\\out.csv"),
+            synth_root
+        ));
+
+        // Case and verbatim-prefix differences must not bypass the check.
+        assert!(is_inside_root(
+            Path::new("z:\\NONEXISTENT_USB_MOUNT\\Evidence\\sub\\out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new("\\\\?\\Z:\\nonexistent_usb_mount\\evidence\\out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("Z:\\nonexistent_usb_mount\\evidence_other\\out.csv"),
+            synth_root
+        ));
+    }
+
+    #[test]
+    fn is_inside_root_posix_lexical_fallback_resolves_parent_dirs() {
+        let synth_root = Path::new("/nonexistent_guap_usb_mount/evidence");
+        assert!(is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/custody/../evidence/sub/out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/evidence/../custody/out.csv"),
+            synth_root
+        ));
+        assert!(!is_inside_root(
+            Path::new("/nonexistent_guap_usb_mount/evidence_other/out.csv"),
+            synth_root
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_inside_root_catches_parent_dir_traversal_over_symlinked_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let protected_root = tmp.path().join("protected_root");
+        let work_dir = tmp.path().join("work");
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&protected_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let symlinked_protected_root = tmp.path().join("symlinked_protected_root");
+        symlink(&protected_root, &symlinked_protected_root).unwrap();
+
+        // Traversing through a nonexistent segment and `..` into a symlink pointing to protected_root
+        let traversal = work_dir
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("symlinked_protected_root")
+            .join("file");
+        assert!(is_inside_root(&traversal, &protected_root));
+        assert!(is_inside_root(&traversal, &symlinked_protected_root));
+
+        // Traversing out to an unrelated directory remains outside protected_root
+        let outside_traversal = work_dir
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("file");
+        assert!(!is_inside_root(&outside_traversal, &protected_root));
+    }
+
+    #[test]
+    fn sanitize_export_filename_stem_replaces_unsafe_chars_and_handles_empty_or_dots() {
+        assert_eq!(sanitize_export_filename_stem("proc_list"), "proc_list");
+        assert_eq!(sanitize_export_filename_stem("adb.devices"), "adb.devices");
+        assert_eq!(
+            sanitize_export_filename_stem("runbook:health_and_security_posture"),
+            "runbook_health_and_security_posture"
+        );
+        assert_eq!(
+            sanitize_export_filename_stem("a:b/c\\d*e?f\"g<h>i|j"),
+            "a_b_c_d_e_f_g_h_i_j"
+        );
+        assert_eq!(
+            sanitize_export_filename_stem("foo\x00bar\n\t\x1f\x7fbaz"),
+            "foo_bar____baz"
+        );
+        assert_eq!(sanitize_export_filename_stem(""), "export");
+        assert_eq!(sanitize_export_filename_stem("   "), "export");
+        assert_eq!(sanitize_export_filename_stem("."), "export");
+        assert_eq!(sanitize_export_filename_stem(".."), "export");
+        assert_eq!(sanitize_export_filename_stem("..."), "export");
+        assert_eq!(sanitize_export_filename_stem(" .. "), "export");
+        assert_eq!(sanitize_export_filename_stem("../secret"), ".._secret");
+    }
+}

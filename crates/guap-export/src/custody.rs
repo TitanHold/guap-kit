@@ -73,13 +73,21 @@ pub struct CustodyManifest {
     pub parent_manifest_sha512: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_case_flags: Vec<EdgeCaseFlag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_envelope_sha256: Option<String>,
 }
 
 impl CustodyManifest {
+    /// Cryptographically seals the v2 envelope digest across all manifest metadata fields.
+    pub fn seal_envelope(&mut self) {
+        self.manifest_envelope_sha256 = Some(compute_manifest_envelope_sha256(self));
+    }
+
     /// Cryptographically chains this manifest to a parent baseline [`CustodyManifest`].
     pub fn chain_from_parent(&mut self, parent: &CustodyManifest) {
         self.parent_manifest_sha256 = Some(parent.merkle_root_sha256.clone());
         self.parent_manifest_sha512 = Some(parent.merkle_root_sha512.clone());
+        self.seal_envelope();
     }
 
     /// Verifies that both parent SHA-256 and SHA-512 Merkle root links match `parent`.
@@ -217,8 +225,82 @@ pub fn compute_metadata_merkle_root_sha256(leaves: &[CustodyLeaf]) -> String {
     compute_merkle_root_sha256(&encoded)
 }
 
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn update_opt_str(hasher: &mut Sha256, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            hasher.update([1u8]);
+            update_len_prefixed(hasher, s.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Computes the deterministic, domain-separated, length-prefixed SHA-256 v2 envelope
+/// seal covering all custody manifest metadata and chain-linkage fields.
+pub fn compute_manifest_envelope_sha256(manifest: &CustodyManifest) -> String {
+    let mut hasher = Sha256::new();
+    update_len_prefixed(&mut hasher, b"guap-custody-envelope-v2");
+    update_len_prefixed(&mut hasher, manifest.tool_id.as_bytes());
+    update_len_prefixed(&mut hasher, manifest.tool_version.as_bytes());
+
+    match manifest.custody_version {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+
+    hasher.update((manifest.artifact_count as u64).to_le_bytes());
+    hasher.update(manifest.total_bytes.to_le_bytes());
+    update_len_prefixed(&mut hasher, manifest.merkle_root_sha256.as_bytes());
+    update_len_prefixed(&mut hasher, manifest.merkle_root_sha512.as_bytes());
+    update_opt_str(&mut hasher, manifest.metadata_merkle_root_sha256.as_deref());
+
+    let profile_tag = match manifest.target_profile {
+        TargetProfile::LiveHost => b"live-host".as_slice(),
+        TargetProfile::UsbForensics => b"usb-forensics".as_slice(),
+    };
+    update_len_prefixed(&mut hasher, profile_tag);
+
+    match &manifest.mount_verification {
+        Some(mv) => {
+            hasher.update([1u8]);
+            update_len_prefixed(&mut hasher, mv.block_device.as_bytes());
+            update_len_prefixed(&mut hasher, mv.fs_type.as_bytes());
+            hasher.update((mv.mount_flags.len() as u64).to_le_bytes());
+            for flag in &mv.mount_flags {
+                update_len_prefixed(&mut hasher, flag.as_bytes());
+            }
+            hasher.update([u8::from(mv.is_read_only_verified)]);
+        }
+        None => hasher.update([0u8]),
+    }
+
+    update_opt_str(&mut hasher, manifest.parent_manifest_sha256.as_deref());
+    update_opt_str(&mut hasher, manifest.parent_manifest_sha512.as_deref());
+
+    hasher.update((manifest.edge_case_flags.len() as u64).to_le_bytes());
+    for flag in &manifest.edge_case_flags {
+        let tag = match flag {
+            EdgeCaseFlag::VolumeEncrypted => b"VolumeEncrypted".as_slice(),
+            EdgeCaseFlag::HibernationActive => b"HibernationActive".as_slice(),
+            EdgeCaseFlag::LiveOnlySkipped => b"LiveOnlySkipped".as_slice(),
+            EdgeCaseFlag::SystemHiveMissing => b"SystemHiveMissing".as_slice(),
+        };
+        update_len_prefixed(&mut hasher, tag);
+    }
+
+    encode_hex_lower(&hasher.finalize())
+}
+
 /// Builds a v2 [`CustodyManifest`] with overflow-checked `total_bytes` summation
-/// and RFC 6962 dual SHA-256/SHA-512 + leaf-metadata Merkle roots.
+/// and RFC 6962 dual SHA-256/SHA-512 + leaf-metadata Merkle roots + v2 envelope seal.
 pub fn try_build_custody_manifest(
     tool_id: impl Into<String>,
     tool_version: impl Into<String>,
@@ -236,7 +318,7 @@ pub fn try_build_custody_manifest(
     }
     let metadata_merkle_root_sha256 = Some(compute_metadata_merkle_root_sha256(&leaves));
 
-    Ok(CustodyManifest {
+    let mut manifest = CustodyManifest {
         generated_at: Utc::now(),
         tool_id: tool_id.into(),
         tool_version: tool_version.into(),
@@ -252,7 +334,10 @@ pub fn try_build_custody_manifest(
         parent_manifest_sha256: None,
         parent_manifest_sha512: None,
         edge_case_flags: Vec::new(),
-    })
+        manifest_envelope_sha256: None,
+    };
+    manifest.seal_envelope();
+    Ok(manifest)
 }
 
 pub fn build_custody_manifest(
@@ -268,7 +353,7 @@ pub fn build_custody_manifest(
         .unwrap_or(u64::MAX);
     let metadata_merkle_root_sha256 = Some(compute_metadata_merkle_root_sha256(&leaves));
 
-    CustodyManifest {
+    let mut manifest = CustodyManifest {
         generated_at: Utc::now(),
         tool_id: tool_id.into(),
         tool_version: tool_version.into(),
@@ -284,7 +369,10 @@ pub fn build_custody_manifest(
         parent_manifest_sha256: None,
         parent_manifest_sha512: None,
         edge_case_flags: Vec::new(),
-    }
+        manifest_envelope_sha256: None,
+    };
+    manifest.seal_envelope();
+    manifest
 }
 
 /// Cryptographically verify the structural and Merkle integrity of a [`CustodyManifest`]:
@@ -295,12 +383,14 @@ pub fn build_custody_manifest(
 /// - `metadata_merkle_root_sha256` matches recomputed leaf-metadata root (fails if stripped
 ///   on any manifest claiming `custody_version >= 2`; legacy v1 manifests without
 ///   `custody_version` remain accepted unless verified with [`verify_custody_manifest_strict`])
+/// - `manifest_envelope_sha256` matches recomputed v2 envelope seal (fails if stripped on v2
+///   manifests or in strict mode)
 pub fn verify_custody_manifest(manifest: &CustodyManifest) -> Result<(), ExportError> {
     verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::CompatV1)
 }
 
-/// Strictly verify a [`CustodyManifest`], requiring `metadata_merkle_root_sha256` to be present
-/// and valid regardless of `custody_version`.
+/// Strictly verify a [`CustodyManifest`], requiring `metadata_merkle_root_sha256` and
+/// `manifest_envelope_sha256` to be present and valid regardless of `custody_version`.
 pub fn verify_custody_manifest_strict(manifest: &CustodyManifest) -> Result<(), ExportError> {
     verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::StrictV2)
 }
@@ -381,6 +471,29 @@ pub fn verify_custody_manifest_with_mode(
         }
     }
 
+    match manifest.manifest_envelope_sha256 {
+        Some(ref declared_envelope) => {
+            let expected_envelope = compute_manifest_envelope_sha256(manifest);
+            if declared_envelope != &expected_envelope {
+                return Err(ExportError::CustodyVerification(format!(
+                    "manifest_envelope_sha256 mismatch: declared {declared_envelope}, computed {expected_envelope}"
+                )));
+            }
+        }
+        None => {
+            if mode == CustodyVerifyMode::StrictV2 {
+                return Err(ExportError::CustodyVerification(
+                    "missing manifest_envelope_sha256 (required in strict v2 custody verification mode)".to_string(),
+                ));
+            }
+            if manifest.custody_version.is_some_and(|v| v >= 2) {
+                return Err(ExportError::CustodyVerification(
+                    "manifest_envelope_sha256 stripped on v2 custody manifest".to_string(),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -390,7 +503,13 @@ pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> R
     {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_vec_pretty(manifest)?;
+    let json = if manifest.custody_version.is_some_and(|v| v >= 2) {
+        let mut sealed = manifest.clone();
+        sealed.seal_envelope();
+        serde_json::to_vec_pretty(&sealed)?
+    } else {
+        serde_json::to_vec_pretty(manifest)?
+    };
     fs::write(path, json)?;
     Ok(())
 }
