@@ -1,40 +1,88 @@
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_SYMLINK_DEPTH: usize = 16;
 
-fn resolve_dangling_symlink(path: &Path, depth: usize) -> Option<PathBuf> {
-    if depth >= MAX_SYMLINK_DEPTH {
-        return None;
+/// Error returned when a path cannot be safely resolved for containment checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathResolutionError {
+    /// Symlink resolution exceeded [`MAX_SYMLINK_DEPTH`] (cyclic or deeply chained symlinks).
+    SymlinkDepthExceeded,
+    /// Encountered a symlink whose target could not be read.
+    UnresolvableSymlink,
+}
+
+impl fmt::Display for PathResolutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SymlinkDepthExceeded => write!(f, "symlink resolution exceeded maximum depth ({MAX_SYMLINK_DEPTH})"),
+            Self::UnresolvableSymlink => write!(f, "symlink target could not be read"),
+        }
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+}
+
+impl std::error::Error for PathResolutionError {}
+
+fn try_resolve_dangling_symlink(path: &Path, depth: usize) -> Result<Option<PathBuf>, PathResolutionError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
     if !meta.file_type().is_symlink() {
-        return None;
+        return Ok(None);
     }
-    let target = fs::read_link(path).ok()?;
+    if depth >= MAX_SYMLINK_DEPTH {
+        return Err(PathResolutionError::SymlinkDepthExceeded);
+    }
+    let target = fs::read_link(path).map_err(|_| PathResolutionError::UnresolvableSymlink)?;
     let joined = if target.is_absolute() {
         target
     } else {
         path.parent().unwrap_or_else(|| Path::new(".")).join(target)
     };
-    Some(canonicalize_or_normalize_depth(&joined, depth + 1))
+    Ok(Some(try_canonicalize_or_normalize_depth(&joined, depth + 1)?))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 /// Resolves `path` to its canonical path when it exists, or normalizes `..` / `.`
 /// relative to the deepest existing canonical ancestor while resolving any existing
 /// or dangling symlinks encountered along the path.
+///
+/// Falls back to lexical normalization if symlink resolution hits [`PathResolutionError`];
+/// security-critical containment checks should use [`try_canonicalize_or_normalize`] or
+/// [`try_is_inside_root`] / [`is_inside_root`].
 pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    canonicalize_or_normalize_depth(path, 0)
+    try_canonicalize_or_normalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
-fn canonicalize_or_normalize_depth(path: &Path, depth: usize) -> PathBuf {
+/// Fallible counterpart to [`canonicalize_or_normalize`] that returns an explicit
+/// [`PathResolutionError`] instead of silently falling back to lexical normalization
+/// when a symlink chain exceeds [`MAX_SYMLINK_DEPTH`] or cannot be read.
+pub fn try_canonicalize_or_normalize(path: &Path) -> Result<PathBuf, PathResolutionError> {
+    try_canonicalize_or_normalize_depth(path, 0)
+}
+
+fn try_canonicalize_or_normalize_depth(path: &Path, depth: usize) -> Result<PathBuf, PathResolutionError> {
     if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
-    if let Some(resolved) = resolve_dangling_symlink(path, depth) {
-        return resolved;
+    if let Some(resolved) = try_resolve_dangling_symlink(path, depth)? {
+        return Ok(resolved);
     }
 
     let mut suffix_rev: Vec<Component<'_>> = Vec::new();
@@ -49,7 +97,7 @@ fn canonicalize_or_normalize_depth(path: &Path, depth: usize) -> PathBuf {
                         out.push(s);
                         if let Ok(canon) = fs::canonicalize(&out) {
                             out = canon;
-                        } else if let Some(resolved) = resolve_dangling_symlink(&out, depth) {
+                        } else if let Some(resolved) = try_resolve_dangling_symlink(&out, depth)? {
                             out = resolved;
                         }
                     }
@@ -60,7 +108,7 @@ fn canonicalize_or_normalize_depth(path: &Path, depth: usize) -> PathBuf {
                     Component::RootDir | Component::Prefix(_) => {}
                 }
             }
-            return out;
+            return Ok(out);
         }
         let Some(last) = p.components().next_back() else {
             break;
@@ -75,32 +123,32 @@ fn canonicalize_or_normalize_depth(path: &Path, depth: usize) -> PathBuf {
     }
 
     // Fallback: purely lexical normalization if no existing ancestor exists.
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
+    Ok(lexical_normalize(path))
+}
+
+/// Fallible containment check returning `Ok(true)` if `candidate` resolves inside (or equal to)
+/// `root`, or `Err(PathResolutionError)` if symlink resolution fails or exceeds the safety depth
+/// limit so callers can fail closed.
+pub fn try_is_inside_root(candidate: &Path, root: &Path) -> Result<bool, PathResolutionError> {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return Ok(false);
     }
-    normalized
+    let canon_root = try_canonicalize_or_normalize(root)?;
+    if canon_root.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let canon_candidate = try_canonicalize_or_normalize(candidate)?;
+    Ok(path_starts_with(&canon_candidate, &canon_root))
 }
 
 /// Returns `true` if `candidate` resolves inside (or equal to) `root` after
 /// deepest-existing-ancestor canonicalization, `..` (`ParentDir`) normalization,
 /// and symlink resolution.
+///
+/// Fails closed (`true`) if symlink resolution hits [`PathResolutionError`] (for example,
+/// a cyclic or >16-hop dangling symlink chain) so protected-root write guards never fail open.
 pub fn is_inside_root(candidate: &Path, root: &Path) -> bool {
-    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
-        return false;
-    }
-    let canon_root = canonicalize_or_normalize(root);
-    if canon_root.as_os_str().is_empty() {
-        return false;
-    }
-    let canon_candidate = canonicalize_or_normalize(candidate);
-    path_starts_with(&canon_candidate, &canon_root)
+    try_is_inside_root(candidate, root).unwrap_or(true)
 }
 
 /// Sanitizes an export filename stem by replacing reserved path/filename
@@ -307,6 +355,45 @@ mod tests {
             .join("outside")
             .join("file");
         assert!(!is_inside_root(&outside_traversal, &protected_root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_depth_exhaustion_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let protected_root = tmp.path().join("protected");
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&protected_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // Build an 18-hop dangling symlink chain pointing to a nonexistent file in protected_root
+        let mut target = protected_root.join("not_yet_created.bin");
+        for i in (0..=MAX_SYMLINK_DEPTH + 1).rev() {
+            let link = work_dir.join(format!("hop_{i}"));
+            symlink(&target, &link).unwrap();
+            target = link;
+        }
+        assert_eq!(
+            try_is_inside_root(&target, &protected_root),
+            Err(PathResolutionError::SymlinkDepthExceeded)
+        );
+        assert!(
+            is_inside_root(&target, &protected_root),
+            "symlink depth exhaustion must fail closed (treated as protected)"
+        );
+
+        // Build a cyclic symlink loop -> must also fail closed
+        let loop_a = work_dir.join("loop_a");
+        let loop_b = work_dir.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert_eq!(
+            try_is_inside_root(&loop_a, &protected_root),
+            Err(PathResolutionError::SymlinkDepthExceeded)
+        );
+        assert!(is_inside_root(&loop_a, &protected_root));
     }
 
     #[test]

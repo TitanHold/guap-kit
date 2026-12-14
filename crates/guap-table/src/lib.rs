@@ -14,7 +14,10 @@ pub use compare::{CellChange, DiffKind, DiffRow, DiffSummary, TableDiff, TableTe
 pub use error::TableError;
 pub use filter::{CompareOp, CompiledFilter, FilterExpr};
 pub use model::{CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableQuery, TableSchema};
-pub use path_guard::{is_inside_root, sanitize_export_filename_stem};
+pub use path_guard::{
+    PathResolutionError, is_inside_root, sanitize_export_filename_stem, try_canonicalize_or_normalize,
+    try_is_inside_root,
+};
 pub use provider::{InMemoryTableProvider, TableProvider, apply_query};
 pub use query::GuapQuery;
 pub use shell::{
