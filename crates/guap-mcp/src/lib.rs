@@ -1526,4 +1526,122 @@ mod tests {
         gate.validate_execution(&GuapToolTargetMetadata::default(), &[outside])
             .unwrap();
     }
+
+    struct FloatSnapshotAction;
+
+    impl ActionCommand for FloatSnapshotAction {
+        fn command_id(&self) -> &'static str {
+            "set_audio_level"
+        }
+
+        fn description(&self) -> &'static str {
+            "Mutating action returning f32-derived float values in rollback_snapshot"
+        }
+
+        fn risk_level(&self) -> ActionRiskLevel {
+            ActionRiskLevel::Mutating
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" }
+                }
+            })
+        }
+
+        fn supports_rollback(&self) -> bool {
+            true
+        }
+
+        fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+            Ok(json!({
+                "dry_run": dry_run,
+                "rolled_back": !dry_run,
+                "snapshot_id": snapshot.snapshot_id
+            }))
+        }
+
+        fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+            let target = args.get("target").and_then(Value::as_str).unwrap_or("default");
+            let vol_db: f32 = 20.0 * 0.65_f32.log10();
+            let peak: f32 = 0.18;
+            let snap = RollbackSnapshot::new(
+                self.command_id(),
+                target,
+                json!({
+                    "volume_db": vol_db,
+                    "peak_level": peak
+                }),
+                "Restore audio level",
+                true,
+            );
+            Ok(json!({
+                "dry_run": dry_run,
+                "applied": !dry_run,
+                "rollback_snapshot": snap
+            }))
+        }
+    }
+
+    #[test]
+    fn guap_rollback_authenticates_f32_float_snapshots_after_json_text_roundtrip() {
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        reg.register_action(Arc::new(FloatSnapshotAction));
+
+        let call_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_audio_level",
+                    "arguments": {
+                        "target": "Speakers",
+                        "dry_run": false,
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(call_resp["result"]["isError"], json!(false));
+
+        let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let snap = parsed["rollback_snapshot"].clone();
+
+        // Tampering with a float field must still be rejected
+        let mut tampered = snap.clone();
+        tampered["before_state"]["peak_level"] = json!(0.99);
+        let tampered_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": tampered,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(tampered_resp["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
+
+        // Exact JSON-text roundtripped snapshot must authenticate and execute
+        let ok_resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": snap,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], json!(false));
+        assert_eq!(ok_resp["result"]["structuredContent"]["rolled_back"], json!(true));
+    }
 }
