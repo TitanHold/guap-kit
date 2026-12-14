@@ -403,12 +403,17 @@ pub fn build_custody_manifest(
 ///   `custody_version` remain accepted unless verified with [`verify_custody_manifest_strict`])
 /// - `manifest_envelope_sha256` matches recomputed v2 envelope seal (fails if stripped on v2
 ///   manifests or in strict mode)
+///
+/// **Security note:** Default `CompatV1` mode cannot distinguish a genuine legacy v1 manifest
+/// from a v2 manifest whose `custody_version`, `metadata_merkle_root_sha256`, and
+/// `manifest_envelope_sha256` were all stripped by an attacker without an external version or
+/// seal reference. Consumers expecting v2 manifests MUST call [`verify_custody_manifest_strict`].
 pub fn verify_custody_manifest(manifest: &CustodyManifest) -> Result<(), ExportError> {
     verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::CompatV1)
 }
 
-/// Strictly verify a [`CustodyManifest`], requiring `metadata_merkle_root_sha256` and
-/// `manifest_envelope_sha256` to be present and valid regardless of `custody_version`.
+/// Strictly verify a [`CustodyManifest`], requiring `custody_version >= 2`,
+/// `metadata_merkle_root_sha256`, and `manifest_envelope_sha256` to be present and valid.
 pub fn verify_custody_manifest_strict(manifest: &CustodyManifest) -> Result<(), ExportError> {
     verify_custody_manifest_with_mode(manifest, CustodyVerifyMode::StrictV2)
 }
@@ -418,6 +423,12 @@ pub fn verify_custody_manifest_with_mode(
     manifest: &CustodyManifest,
     mode: CustodyVerifyMode,
 ) -> Result<(), ExportError> {
+    if mode == CustodyVerifyMode::StrictV2 && !manifest.custody_version.is_some_and(|v| v >= 2) {
+        return Err(ExportError::CustodyVerification(format!(
+            "strict v2 custody verification requires custody_version >= 2 (found {:?})",
+            manifest.custody_version
+        )));
+    }
     if manifest.artifact_count != manifest.leaves.len() {
         return Err(ExportError::CustodyVerification(format!(
             "artifact_count mismatch: declared {}, found {} leaves",

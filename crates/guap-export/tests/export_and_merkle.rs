@@ -516,6 +516,12 @@ fn verify_custody_manifest_accepts_valid_and_detects_metadata_tampering() {
     assert!(strip_env_err.to_string().contains("manifest_envelope_sha256 stripped"));
     assert!(verify_custody_manifest_strict(&m).is_err());
 
+    // StrictV2 rejects downgraded custody_version even when envelope fields are recomputed
+    let mut downgraded = sealed.clone();
+    downgraded.custody_version = Some(1);
+    downgraded.seal_envelope();
+    assert!(verify_custody_manifest_strict(&downgraded).is_err());
+
     // write_custody_manifest_json auto-seals v2 manifests whose metadata fields were mutated before writing
     let tmp = tempfile::tempdir().unwrap();
     let written_path = tmp.path().join("auto_sealed.custody.json");

@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use guap_table::TableData;
-pub use guap_table::is_inside_root;
+pub use guap_table::{PathResolutionError, is_inside_root, try_is_inside_root};
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 

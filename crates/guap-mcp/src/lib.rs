@@ -158,16 +158,33 @@ impl PolicyGate {
             return Ok(());
         }
         for path in target_paths {
-            if self.is_protected_path(path) {
-                return Err(JsonRpcError::policy_denied(format!(
-                    "Safety Refusal: Write access to protected evidence root '{}' is blocked.",
-                    path.display()
-                ))
-                .with_data(json!({
-                    "target_path": path.display().to_string(),
-                    "policy_mode": format!("{:?}", self.mode),
-                    "forensic_lock": self.forensic_lock,
-                })));
+            for prot in &self.protected_roots {
+                match guap_table::try_is_inside_root(path, prot) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(JsonRpcError::policy_denied(format!(
+                            "Safety Refusal: Write access to protected evidence root '{}' is blocked.",
+                            path.display()
+                        ))
+                        .with_data(json!({
+                            "target_path": path.display().to_string(),
+                            "policy_mode": format!("{:?}", self.mode),
+                            "forensic_lock": self.forensic_lock,
+                        })));
+                    }
+                    Err(err) => {
+                        return Err(JsonRpcError::policy_denied(format!(
+                            "Safety Refusal: Cannot verify write path '{}' outside protected evidence root ({err}).",
+                            path.display()
+                        ))
+                        .with_data(json!({
+                            "target_path": path.display().to_string(),
+                            "resolution_error": err.to_string(),
+                            "policy_mode": format!("{:?}", self.mode),
+                            "forensic_lock": self.forensic_lock,
+                        })));
+                    }
+                }
             }
         }
         Ok(())
@@ -618,11 +635,14 @@ impl McpServerRegistry {
         };
 
         if !action.supports_rollback() {
-            return action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from);
+            return Err(JsonRpcError::from(McpToolError::ExecutionFailed(format!(
+                "action '{}' does not implement automated rollback",
+                action.command_id()
+            ))));
         }
 
         if !dry_run {
-            let guard = self
+            let mut guard = self
                 .issued_snapshots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -635,17 +655,12 @@ impl McpServerRegistry {
                     snapshot.snapshot_id
                 )));
             }
-        }
-
-        let result = action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)?;
-        if !dry_run {
-            let mut guard = self
-                .issued_snapshots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Atomically consume the server-issued snapshot before releasing the lock so two
+            // concurrent live rollback requests can never replay the same snapshot.
             guard.remove(&snapshot.snapshot_id);
         }
-        Ok(result)
+
+        action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)
     }
 
     fn enforce_mutating_gate(&self, tool_name: &str, args: &Value, dry_run: bool) -> Result<(), JsonRpcError> {
@@ -1643,5 +1658,161 @@ mod tests {
             .unwrap();
         assert_eq!(ok_resp["result"]["isError"], json!(false));
         assert_eq!(ok_resp["result"]["structuredContent"]["rolled_back"], json!(true));
+    }
+
+    #[test]
+    fn guap_rollback_never_invokes_action_rollback_when_supports_rollback_is_false() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MisconfiguredUnsupportedAction {
+            invocations: Arc<AtomicUsize>,
+        }
+
+        impl ActionCommand for MisconfiguredUnsupportedAction {
+            fn command_id(&self) -> &'static str {
+                "misconfigured_action"
+            }
+
+            fn description(&self) -> &'static str {
+                "Overrides rollback() while reporting supports_rollback() == false"
+            }
+
+            fn risk_level(&self) -> ActionRiskLevel {
+                ActionRiskLevel::Mutating
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn supports_rollback(&self) -> bool {
+                false
+            }
+
+            fn rollback(&self, _snapshot: &RollbackSnapshot, _dry_run: bool) -> Result<Value, McpToolError> {
+                self.invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "should_never_execute": true }))
+            }
+
+            fn execute(&self, _args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        reg.register_action(Arc::new(MisconfiguredUnsupportedAction {
+            invocations: Arc::clone(&invocations),
+        }));
+
+        let forged = RollbackSnapshot::new("misconfigured_action", "target", json!({}), "forged", true);
+        let resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": forged,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(resp["error"]["code"], json!(JsonRpcError::INTERNAL_ERROR));
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn guap_rollback_atomic_claim_blocks_concurrent_replay() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct SlowRollableAction {
+            invocations: Arc<AtomicUsize>,
+        }
+
+        impl ActionCommand for SlowRollableAction {
+            fn command_id(&self) -> &'static str {
+                "slow_rollable"
+            }
+
+            fn description(&self) -> &'static str {
+                "Sleeps during rollback to widen any TOCTOU replay window"
+            }
+
+            fn risk_level(&self) -> ActionRiskLevel {
+                ActionRiskLevel::Mutating
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn supports_rollback(&self) -> bool {
+                true
+            }
+
+            fn rollback(&self, snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+                if !dry_run {
+                    std::thread::sleep(Duration::from_millis(60));
+                    self.invocations.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "rolled_back": !dry_run, "snapshot_id": snapshot.snapshot_id }))
+            }
+
+            fn execute(&self, _args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        reg.register_action(Arc::new(SlowRollableAction {
+            invocations: Arc::clone(&invocations),
+        }));
+        let snap = RollbackSnapshot::new("slow_rollable", "svc", json!({ "state": "on" }), "restore", true)
+            .with_snapshot_id("rb-concurrent-001");
+        reg.register_issued_snapshot(snap.clone());
+
+        let reg = Arc::new(reg);
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for id in [1_u64, 2_u64] {
+            let reg_c = Arc::clone(&reg);
+            let bar_c = Arc::clone(&barrier);
+            let snap_c = snap.clone();
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                reg_c
+                    .handle_jsonrpc_request(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "guap/rollback",
+                        "params": {
+                            "snapshot": snap_c,
+                            "dry_run": false,
+                            "confirm_destructive": true
+                        }
+                    }))
+                    .unwrap()
+            }));
+        }
+
+        let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let successes = results
+            .iter()
+            .filter(|r| r.get("result").is_some_and(|v| v["isError"] == json!(false)))
+            .count();
+        let denials = results
+            .iter()
+            .filter(|r| {
+                r.get("error")
+                    .is_some_and(|e| e["code"] == json!(JsonRpcError::POLICY_DENIED))
+            })
+            .count();
+        assert_eq!(successes, 1, "expected exactly 1 live rollback success: {results:?}");
+        assert_eq!(denials, 1, "expected exactly 1 concurrent replay denial: {results:?}");
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
     }
 }
