@@ -236,7 +236,8 @@ mod win {
     }
 
     pub(super) fn probe(path: &Path) -> Result<MountVerification, ProbeError> {
-        let path_w = HSTRING::from(path.as_os_str());
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_w = HSTRING::from(canonical.as_os_str());
 
         let mut root_buf = [0u16; 1024];
         // SAFETY: `path_w` is a valid NUL-terminated wide string and `root_buf` is a writable 1024-`u16` buffer.
@@ -292,7 +293,7 @@ mod win {
                     )
                 } {
                     Ok(()) => Some(true),
-                    Err(e) if ((e.code().0 as u32) & 0xFFFF) == ERROR_WRITE_PROTECT => Some(false),
+                    Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_WRITE_PROTECT) => Some(false),
                     Err(_) => None,
                 }
             }

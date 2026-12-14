@@ -3,12 +3,38 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+const MAX_SYMLINK_DEPTH: usize = 16;
+
+fn resolve_dangling_symlink(path: &Path, depth: usize) -> Option<PathBuf> {
+    if depth >= MAX_SYMLINK_DEPTH {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let target = fs::read_link(path).ok()?;
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+    };
+    Some(canonicalize_or_normalize_depth(&joined, depth + 1))
+}
+
 /// Resolves `path` to its canonical path when it exists, or normalizes `..` / `.`
 /// relative to the deepest existing canonical ancestor while resolving any existing
-/// symlinks encountered after `..` traversal.
+/// or dangling symlinks encountered along the path.
 pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    canonicalize_or_normalize_depth(path, 0)
+}
+
+fn canonicalize_or_normalize_depth(path: &Path, depth: usize) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
+    }
+    if let Some(resolved) = resolve_dangling_symlink(path, depth) {
+        return resolved;
     }
 
     let mut suffix_rev: Vec<Component<'_>> = Vec::new();
@@ -23,6 +49,8 @@ pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
                         out.push(s);
                         if let Ok(canon) = fs::canonicalize(&out) {
                             out = canon;
+                        } else if let Some(resolved) = resolve_dangling_symlink(&out, depth) {
+                            out = resolved;
                         }
                     }
                     Component::CurDir => {}
@@ -118,9 +146,12 @@ fn path_starts_with(candidate: &Path, root: &Path) -> bool {
 #[cfg(windows)]
 fn windows_comparable_components(path: &Path) -> Vec<String> {
     let raw = path.as_os_str().to_string_lossy();
-    let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    let plain = if raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case(r"\\.\UNC\"))
+    {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix(r"\\.\")) {
         rest.to_string()
     } else {
         raw.into_owned()
@@ -214,6 +245,14 @@ mod tests {
         assert!(!is_inside_root(
             Path::new("Z:\\nonexistent_usb_mount\\evidence_other\\out.csv"),
             synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new(r"\\.\Z:\nonexistent_usb_mount\evidence\out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new(r"\\?\unc\filesrv\share\evidence\out.csv"),
+            Path::new(r"\\filesrv\share\evidence")
         ));
     }
 
