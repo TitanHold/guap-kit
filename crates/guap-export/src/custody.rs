@@ -71,6 +71,8 @@ pub struct CustodyManifest {
     pub parent_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_manifest_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_manifest_envelope_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_case_flags: Vec<EdgeCaseFlag>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,17 +89,23 @@ impl CustodyManifest {
     pub fn chain_from_parent(&mut self, parent: &CustodyManifest) {
         self.parent_manifest_sha256 = Some(parent.merkle_root_sha256.clone());
         self.parent_manifest_sha512 = Some(parent.merkle_root_sha512.clone());
+        self.parent_manifest_envelope_sha256 = parent.manifest_envelope_sha256.clone();
         self.seal_envelope();
     }
 
-    /// Verifies that both parent SHA-256 and SHA-512 Merkle root links match `parent`.
+    /// Verifies that parent SHA-256/SHA-512 Merkle root links (and parent envelope seal when present) match `parent`.
     pub fn verify_parent_link(&self, parent: &CustodyManifest) -> bool {
         if parent.merkle_root_sha256.is_empty() || parent.merkle_root_sha512.is_empty() {
             return false;
         }
         let sha256_match = self.parent_manifest_sha256.as_deref() == Some(parent.merkle_root_sha256.as_str());
         let sha512_match = self.parent_manifest_sha512.as_deref() == Some(parent.merkle_root_sha512.as_str());
-        sha256_match && sha512_match
+        let env_match = match (&self.parent_manifest_envelope_sha256, &parent.manifest_envelope_sha256) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        sha256_match && sha512_match && env_match
     }
 }
 
@@ -245,6 +253,13 @@ fn update_opt_str(hasher: &mut Sha256, opt: Option<&str>) {
 pub fn compute_manifest_envelope_sha256(manifest: &CustodyManifest) -> String {
     let mut hasher = Sha256::new();
     update_len_prefixed(&mut hasher, b"guap-custody-envelope-v2");
+    update_len_prefixed(
+        &mut hasher,
+        manifest
+            .generated_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            .as_bytes(),
+    );
     update_len_prefixed(&mut hasher, manifest.tool_id.as_bytes());
     update_len_prefixed(&mut hasher, manifest.tool_version.as_bytes());
 
@@ -284,6 +299,7 @@ pub fn compute_manifest_envelope_sha256(manifest: &CustodyManifest) -> String {
 
     update_opt_str(&mut hasher, manifest.parent_manifest_sha256.as_deref());
     update_opt_str(&mut hasher, manifest.parent_manifest_sha512.as_deref());
+    update_opt_str(&mut hasher, manifest.parent_manifest_envelope_sha256.as_deref());
 
     hasher.update((manifest.edge_case_flags.len() as u64).to_le_bytes());
     for flag in &manifest.edge_case_flags {
@@ -333,6 +349,7 @@ pub fn try_build_custody_manifest(
         mount_verification: None,
         parent_manifest_sha256: None,
         parent_manifest_sha512: None,
+        parent_manifest_envelope_sha256: None,
         edge_case_flags: Vec::new(),
         manifest_envelope_sha256: None,
     };
@@ -368,6 +385,7 @@ pub fn build_custody_manifest(
         mount_verification: None,
         parent_manifest_sha256: None,
         parent_manifest_sha512: None,
+        parent_manifest_envelope_sha256: None,
         edge_case_flags: Vec::new(),
         manifest_envelope_sha256: None,
     };
@@ -598,7 +616,7 @@ mod tests {
         verify_custody_manifest(&child).unwrap();
         verify_custody_manifest_strict(&child).unwrap();
 
-        // Tampering with either parent hash breaks verify_parent_link
+        // Tampering with either parent hash or parent envelope breaks verify_parent_link
         let mut tampered_256 = child.clone();
         tampered_256.parent_manifest_sha256 = Some(sha256_hex(b"forged"));
         assert!(!tampered_256.verify_parent_link(&parent));
@@ -606,6 +624,16 @@ mod tests {
         let mut tampered_512 = child.clone();
         tampered_512.parent_manifest_sha512 = Some(sha512_hex(b"forged"));
         assert!(!tampered_512.verify_parent_link(&parent));
+
+        let mut tampered_parent = parent.clone();
+        tampered_parent.generated_at += chrono::Duration::seconds(60);
+        tampered_parent.seal_envelope();
+        assert!(!child.verify_parent_link(&tampered_parent));
+
+        // Tampering with generated_at invalidates strict v2 envelope verification
+        let mut tampered_ts = child.clone();
+        tampered_ts.generated_at += chrono::Duration::seconds(5);
+        assert!(verify_custody_manifest_strict(&tampered_ts).is_err());
 
         // Legacy JSON missing new additive fields deserializes cleanly via #[serde(default)]
         let mut legacy_val = serde_json::to_value(&parent).unwrap();

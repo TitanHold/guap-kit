@@ -7,7 +7,7 @@ use crate::{ExportError, ExportOptions};
 pub fn neutralize_spreadsheet_cell(raw: &str) -> String {
     if raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
         || raw
-            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .trim_start_matches([' ', '\t', '\r', '\n', '\u{FEFF}'])
             .starts_with(['=', '+', '-', '@'])
     {
         format!("'{raw}")

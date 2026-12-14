@@ -43,9 +43,10 @@ impl RollbackSnapshot {
     ) -> Self {
         let now = SystemTime::now();
         let unix_ms = now.duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let pid = std::process::id();
         let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
-            snapshot_id: format!("rb-{unix_ms}-{seq:04}"),
+            snapshot_id: format!("rb-{unix_ms}-{pid}-{seq:04}"),
             action: action.into(),
             target: target.into(),
             captured_at_utc: format_system_time_rfc3339_utc(now),
@@ -131,11 +132,18 @@ impl RollbackStore {
             if !name.ends_with(ROLLBACK_FILE_SUFFIX) || name.starts_with('.') {
                 continue;
             }
+            let expected_stem = name.strip_suffix(ROLLBACK_FILE_SUFFIX).unwrap_or(name);
             let bytes = fs::read(&path).map_err(|e| {
                 McpToolError::ExecutionFailed(format!("failed reading rollback snapshot '{}': {e}", name))
             })?;
             let snapshot: RollbackSnapshot = serde_json::from_slice(&bytes)?;
             validate_snapshot_id(&snapshot.snapshot_id)?;
+            if snapshot.snapshot_id != expected_stem {
+                return Err(McpToolError::InvalidParams(format!(
+                    "rollback snapshot id mismatch on disk: file '{}' contains snapshot_id '{}'",
+                    name, snapshot.snapshot_id
+                )));
+            }
             loaded.insert(snapshot.snapshot_id.clone(), snapshot);
         }
 
@@ -507,8 +515,15 @@ mod tests {
 
         let err = store.get("rb-expected").unwrap_err();
         assert!(err.to_string().contains("mismatch"));
-        // Mismatched entry must not be cached under either key
+        // Mismatched entry must not be cached under either key, and with_dir must also reject it
         assert!(store.list().unwrap().is_empty());
+        assert!(
+            RollbackStore::with_dir(tmp.path())
+                .unwrap_err()
+                .to_string()
+                .contains("mismatch")
+        );
+        fs::remove_file(&spoof_path).unwrap();
 
         // Overwriting an existing snapshot via record() succeeds cleanly and leaves no .tmp/.bak files
         let first = RollbackSnapshot::new("svc", "Spooler", json!({ "gen": 1 }), "restore 1", true)

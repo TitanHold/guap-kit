@@ -79,6 +79,8 @@ fn sample_table() -> TableData {
 #[test]
 fn csv_rfc4180_and_formula_neutralization() {
     assert_eq!(neutralize_spreadsheet_cell("=1+1"), "'=1+1");
+    assert_eq!(neutralize_spreadsheet_cell("\u{FEFF}=1+1"), "'\u{FEFF}=1+1");
+    assert_eq!(neutralize_spreadsheet_cell(" \u{FEFF}+cmd"), "' \u{FEFF}+cmd");
     assert_eq!(neutralize_spreadsheet_cell("+cmd"), "'+cmd");
     assert_eq!(neutralize_spreadsheet_cell("-2+3"), "'-2+3");
     assert_eq!(neutralize_spreadsheet_cell("@SUM(1)"), "'@SUM(1)");

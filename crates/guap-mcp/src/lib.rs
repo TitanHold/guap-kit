@@ -152,9 +152,9 @@ impl PolicyGate {
             .any(|prot| guap_table::is_inside_root(path, prot))
     }
 
-    /// Verifies that none of `target_paths` write into a protected evidence root while locked.
+    /// Verifies that none of `target_paths` write into any configured protected evidence root.
     pub fn validate_write_paths(&self, target_paths: &[PathBuf]) -> Result<(), JsonRpcError> {
-        if !self.forensic_lock {
+        if self.protected_roots.is_empty() {
             return Ok(());
         }
         for path in target_paths {
@@ -165,8 +165,8 @@ impl PolicyGate {
                 ))
                 .with_data(json!({
                     "target_path": path.display().to_string(),
-                    "policy_mode": "ReadOnlyOnly",
-                    "forensic_lock": true,
+                    "policy_mode": format!("{:?}", self.mode),
+                    "forensic_lock": self.forensic_lock,
                 })));
             }
         }
@@ -321,6 +321,7 @@ pub struct McpServerRegistry {
     gate: PolicyGate,
     tables: BTreeMap<String, Arc<dyn TableProvider>>,
     actions: BTreeMap<String, Arc<dyn ActionCommand>>,
+    issued_snapshots: std::sync::Mutex<BTreeMap<String, RollbackSnapshot>>,
 }
 
 impl Default for McpServerRegistry {
@@ -337,6 +338,7 @@ impl McpServerRegistry {
             gate: PolicyGate::new(policy),
             tables: BTreeMap::new(),
             actions: BTreeMap::new(),
+            issued_snapshots: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -348,6 +350,30 @@ impl McpServerRegistry {
             gate: PolicyGate::new_forensic_locked(protected_roots),
             tables: BTreeMap::new(),
             actions: BTreeMap::new(),
+            issued_snapshots: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Explicitly registers a trusted server-side [`RollbackSnapshot`] (for example, reloaded
+    /// from a verified [`RollbackStore`]) so live `guap/rollback` may authenticate it.
+    pub fn register_issued_snapshot(&self, snapshot: RollbackSnapshot) {
+        if snapshot.restorable && !snapshot.snapshot_id.trim().is_empty() {
+            let mut guard = self
+                .issued_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(snapshot.snapshot_id.clone(), snapshot);
+        }
+    }
+
+    fn capture_issued_snapshot_from_result(&self, result: &Value) {
+        let candidate = result
+            .get("rollback_snapshot")
+            .or_else(|| result.pointer("/structuredContent/rollback_snapshot"));
+        if let Some(val) = candidate
+            && let Ok(snap) = serde_json::from_value::<RollbackSnapshot>(val.clone())
+        {
+            self.register_issued_snapshot(snap);
         }
     }
 
@@ -532,7 +558,11 @@ impl McpServerRegistry {
             {
                 obj.remove("confirm_destructive");
             }
-            return action.execute(&exec_args, dry_run).map_err(JsonRpcError::from);
+            let result = action.execute(&exec_args, dry_run).map_err(JsonRpcError::from)?;
+            if !dry_run {
+                self.capture_issued_snapshot_from_result(&result);
+            }
+            return Ok(result);
         }
 
         Err(JsonRpcError::method_not_found(format!("unknown tool '{name}'")))
@@ -587,7 +617,35 @@ impl McpServerRegistry {
             )));
         };
 
-        action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)
+        if !action.supports_rollback() {
+            return action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from);
+        }
+
+        if !dry_run {
+            let guard = self
+                .issued_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let verified = guard
+                .get(&snapshot.snapshot_id)
+                .is_some_and(|recorded| recorded == &snapshot);
+            if !verified {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "SAFETY REFUSAL: rollback snapshot '{}' was not issued by this server or was modified",
+                    snapshot.snapshot_id
+                )));
+            }
+        }
+
+        let result = action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)?;
+        if !dry_run {
+            let mut guard = self
+                .issued_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&snapshot.snapshot_id);
+        }
+        Ok(result)
     }
 
     fn enforce_mutating_gate(&self, tool_name: &str, args: &Value, dry_run: bool) -> Result<(), JsonRpcError> {
@@ -821,6 +879,12 @@ impl McpServerRegistry {
 }
 
 fn extract_write_target_paths(args: &Value, include_generic_path: bool) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    collect_write_target_paths_recursive(args, include_generic_path, &mut paths);
+    paths
+}
+
+fn collect_write_target_paths_recursive(value: &Value, include_generic_path: bool, out: &mut Vec<PathBuf>) {
     const WRITE_KEYS: &[&str] = &[
         "output",
         "output_path",
@@ -830,20 +894,31 @@ fn extract_write_target_paths(args: &Value, include_generic_path: bool) -> Vec<P
         "dest",
         "destination",
         "target_path",
+        "file_path",
+        "report_path",
         "out",
         "out_dir",
     ];
-    let Some(obj) = args.as_object() else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for key in WRITE_KEYS {
-        collect_path_values(obj.get(*key), &mut paths);
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if WRITE_KEYS.contains(&k.as_str()) || (include_generic_path && k == "path") {
+                    collect_path_values(Some(v), out);
+                }
+                if v.is_object() || v.is_array() {
+                    collect_write_target_paths_recursive(v, include_generic_path, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    collect_write_target_paths_recursive(item, include_generic_path, out);
+                }
+            }
+        }
+        _ => {}
     }
-    if include_generic_path {
-        collect_path_values(obj.get("path"), &mut paths);
-    }
-    paths
 }
 
 fn collect_path_values(value: Option<&Value>, out: &mut Vec<PathBuf>) {

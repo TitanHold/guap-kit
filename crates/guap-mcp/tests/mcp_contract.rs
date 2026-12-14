@@ -1040,7 +1040,19 @@ fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
         .unwrap();
     assert_eq!(bad_confirm["error"]["code"], JsonRpcError::INVALID_PARAMS);
 
-    // Confirmed live rollback executes and returns structuredContent
+    // Unissued/forged live rollback snapshot is rejected (-32003)
+    let forged_err = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2110,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": false, "confirm_destructive": true }
+        }))
+        .unwrap();
+    assert_eq!(forged_err["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Registering the server-issued snapshot permits one confirmed live rollback
+    reg.register_issued_snapshot(restorable_snap.clone());
     let live_ok = reg
         .handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
@@ -1052,6 +1064,17 @@ fn initialize_advertises_guap_rollback_and_dispatch_enforces_contract() {
     assert_eq!(live_ok["result"]["isError"], false);
     assert_eq!(live_ok["result"]["structuredContent"]["rolled_back"], true);
     assert_eq!(live_ok["result"]["structuredContent"]["snapshot_id"], "rb-test-001");
+
+    // Replaying the already-consumed snapshot is rejected (-32003)
+    let replay_err = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 212,
+            "method": "guap/rollback",
+            "params": { "snapshot": restorable_snap, "dry_run": false, "confirm_destructive": true }
+        }))
+        .unwrap();
+    assert_eq!(replay_err["error"]["code"], JsonRpcError::POLICY_DENIED);
 }
 
 #[test]
