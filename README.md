@@ -3,6 +3,8 @@
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use.** GUAP and `guap-kit` are currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
+> **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
+
 Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/TitanHold/guap-kit/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -40,7 +42,7 @@ guap-kit/
     ├── guap-gui-win32/         # Reusable native Win32 virtual SysListView32 host (`LVS_OWNERDATA`, DWM/UxTheme dark mode, hex pane)
     ├── guap-gui-iced/          # `#![forbid(unsafe_code)]` Reusable Iced 0.14 paginated IcedDataGrid & JSON/hex inspector
     ├── guap-mcp/               # `#![forbid(unsafe_code)]` MCP JSON-RPC 2.0 (2024-11-05) stdio registry with PolicyMode gates
-    └── guap-volume/            # Read-only volume probes for forensic evidence roots (macOS `statfs`, Windows volume + disk write protection)
+    └── guap-volume/            # Read-only volume probes for forensic evidence roots (Linux `/proc/mounts`, Windows volume + disk write protection)
 ```
 
 ---
@@ -67,7 +69,7 @@ guap-kit/
 - **`PolicyGate` & Compensating Rollback (`RollbackSnapshot` / `RollbackStore`)**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`, `supports_rollback()`, `rollback(&self, snapshot, dry_run)`), enforcing `ReadOnlyOnly` / `forensic_lock` / `validate_write_paths` / `restorable == true` checks and persisting atomic `RollbackStore` snapshots (`in_memory` or `with_dir` with `0700` Unix permissions) without altering `tools/list` counts.
 
 ### 5. `guap-volume`
-- **Evidence-Root Volume Probes**: `probe_volume(path)` reports the volume under a forensic evidence root as a `MountVerification`. On macOS it maps `statfs(2)` flags to `ro`, `noatime`, `nodev`, `noexec`, `nosuid`. On Windows it requires `FILE_READ_ONLY_VOLUME` (`GetVolumeInformationW`) and a write-protected disk (`IOCTL_DISK_IS_WRITABLE` failing with `ERROR_WRITE_PROTECT`). Linux callers keep parsing `/proc/mounts`.
+- **Evidence-Root Volume Probes**: `probe_volume(path)` reports the volume under a forensic evidence root as a `MountVerification`. Linux callers parse `/proc/mounts` for `ro`, `noatime`, `nodev`, `noexec`, `nosuid` (a best-effort POSIX `statfs(2)` helper exists in source, though macOS is not currently built or supported). On Windows it requires `FILE_READ_ONLY_VOLUME` (`GetVolumeInformationW`) and a write-protected disk (`IOCTL_DISK_IS_WRITABLE` failing with `ERROR_WRITE_PROTECT`). Linux callers keep parsing `/proc/mounts`.
 - **Per-Host Policy**: `HostPlatform::required_flags()` and `is_strict_for()` give Runbook #7 one place to decide whether triage may start. Every `unsafe` block carries a `// SAFETY:` note under `#![deny(clippy::undocumented_unsafe_blocks)]`; the probes open volumes with a zero access mask (metadata only).
 
 ---
