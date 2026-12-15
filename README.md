@@ -7,7 +7,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
-[![Workspace: 5 Crates](https://img.shields.io/badge/Workspace-5%20Crates-emerald.svg)](Cargo.toml)
+[![Workspace: 6 Crates](https://img.shields.io/badge/Workspace-6%20Crates-emerald.svg)](Cargo.toml)
 [![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
 **`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, `fs2rust`, and `robocopy2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
@@ -26,7 +26,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 
 ---
 
-## Workspace Architecture (5 Crates)
+## Workspace Architecture (6 Crates)
 
 ```text
 guap-kit/
@@ -83,6 +83,7 @@ guap-export = { path = "../guap-kit/crates/guap-export" }
 guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" } # or default-features = false in headless crates
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
+guap-volume = { path = "../guap-kit/crates/guap-volume" }
 ```
 
 ### `guap-gui-win32` Manifest & Feature Guidance
@@ -105,13 +106,12 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 
 ---
 
-## Roadmap: Dual-Mode Support (`live-host` + `usb-forensics`, Planned)
+## Dual-Mode Support (`live-host` + `usb-forensics`)
 
-See the flagship [GUAP Roadmap](https://github.com/TitanHold/guap/blob/main/ROADMAP.md) for the full ecosystem schedule. Planned `guap-kit` additions:
+See the flagship [GUAP Roadmap](https://github.com/TitanHold/guap/blob/main/ROADMAP.md) for the full ecosystem schedule:
 
-- **Target-Mode Metadata & UI Indicators (`guap-table`, `guap-gui-win32`, `guap-gui-iced`):** Support `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging and profile-compatibility / `RO PASS` mount indicators.
-- **Forensic Read-Only Lock (`guap-mcp`):** Enforce `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) across mutating actions when invoked under `--profile usb-forensics`.
-- **Pre-Boot to USB Custody Chaining (`guap-export`):** Link pre-boot live baseline `CustodyManifest` records to post-boot USB triage manifests using dual SHA-256 + SHA-512 Merkle roots.
+- **Implemented (`guap-table`, `guap-export`, `guap-mcp`, `guap-volume`):** `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging, `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) forensic lock under `--profile usb-forensics`, cross-platform host evidence-root volume verification (`guap-volume`), and pre-boot-to-USB dual SHA-256 + SHA-512 Merkle `CustodyManifest` chaining.
+- **Planned (`guap-gui-win32`, `guap-gui-iced`):** Profile-compatibility and `RO PASS` mount indicators inside desktop workbench views.
 
 ---
 
