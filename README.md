@@ -5,6 +5,12 @@
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release
+
+- **Initial v1 Alpha Release (`2026.12.15-7899`)**: [GUAP-Kit v1 Alpha (2026.12.15-7899)](https://github.com/TitanHold/guap-kit/releases/tag/2026.12.15-7899) *(Windows `x86_64` and Linux `x86_64`; macOS not currently supported)*.
+<!-- GUAP-ALPHA-END -->
+
 Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca**](https://guap.ca) • [**Project Wiki**](https://github.com/TitanHold/guap-kit/wiki)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
