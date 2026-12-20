@@ -10,6 +10,9 @@ homepage.workspace = true
 publish = false
 description = "Read-only volume probes (macOS statfs, Windows volume and disk write protection) for GUAP forensic evidence roots"
 
+[lints]
+workspace = true
+
 [dependencies]
 guap-export.workspace = true
 

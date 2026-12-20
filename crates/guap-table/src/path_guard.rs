@@ -153,7 +153,10 @@ pub fn is_inside_root(candidate: &Path, root: &Path) -> bool {
 
 /// Sanitizes an export filename stem by replacing reserved path/filename
 /// characters (`:`, `/`, `\`, `*`, `?`, `"`, `<`, `>`, `|`) and ASCII control
-/// characters with `'_'`, returning `"export"` if empty or dots-only.
+/// characters with `'_'`, trimming leading whitespace and trailing dots/spaces,
+/// prefixing Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extension) with `'_'`, and
+/// returning `"export"` if empty or dots-only.
 pub fn sanitize_export_filename_stem(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
@@ -165,12 +168,45 @@ pub fn sanitize_export_filename_stem(raw: &str) -> String {
             }
         })
         .collect();
-    let trimmed = sanitized.trim();
+    let trimmed = sanitized
+        .trim_start()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
         "export".to_string()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("_{trimmed}")
     } else {
-        sanitized
+        trimmed.to_string()
     }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end();
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Component-wise prefix check.
@@ -193,7 +229,7 @@ fn path_starts_with(candidate: &Path, root: &Path) -> bool {
 
 #[cfg(windows)]
 fn windows_comparable_components(path: &Path) -> Vec<String> {
-    let raw = path.as_os_str().to_string_lossy();
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
     let plain = if raw
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case(r"\\.\UNC\"))
@@ -202,7 +238,7 @@ fn windows_comparable_components(path: &Path) -> Vec<String> {
     } else if let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix(r"\\.\")) {
         rest.to_string()
     } else {
-        raw.into_owned()
+        raw
     };
     Path::new(&plain)
         .components()
@@ -300,6 +336,18 @@ mod tests {
         ));
         assert!(is_inside_root(
             Path::new(r"\\?\unc\filesrv\share\evidence\out.csv"),
+            Path::new(r"\\filesrv\share\evidence")
+        ));
+        assert!(is_inside_root(
+            Path::new("//./Z:/nonexistent_usb_mount/evidence/out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new("//?/Z:/nonexistent_usb_mount/evidence/out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new("//?/UNC/filesrv/share/evidence/out.csv"),
             Path::new(r"\\filesrv\share\evidence")
         ));
     }
@@ -419,5 +467,19 @@ mod tests {
         assert_eq!(sanitize_export_filename_stem("..."), "export");
         assert_eq!(sanitize_export_filename_stem(" .. "), "export");
         assert_eq!(sanitize_export_filename_stem("../secret"), ".._secret");
+        assert_eq!(sanitize_export_filename_stem("report. "), "report");
+        assert_eq!(sanitize_export_filename_stem("report..."), "report");
+        assert_eq!(sanitize_export_filename_stem("CON"), "_CON");
+        assert_eq!(sanitize_export_filename_stem("con.txt"), "_con.txt");
+        assert_eq!(sanitize_export_filename_stem("PRN"), "_PRN");
+        assert_eq!(sanitize_export_filename_stem("AUX"), "_AUX");
+        assert_eq!(sanitize_export_filename_stem("nul.csv"), "_nul.csv");
+        assert_eq!(sanitize_export_filename_stem("COM1"), "_COM1");
+        assert_eq!(sanitize_export_filename_stem("COM9.log."), "_COM9.log");
+        assert_eq!(sanitize_export_filename_stem("LPT1"), "_LPT1");
+        assert_eq!(sanitize_export_filename_stem("lpt9 .txt"), "_lpt9 .txt");
+        assert_eq!(sanitize_export_filename_stem("  NUL  "), "_NUL");
+        assert_eq!(sanitize_export_filename_stem("COM10"), "COM10");
+        assert_eq!(sanitize_export_filename_stem("console"), "console");
     }
 }

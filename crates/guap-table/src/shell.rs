@@ -594,6 +594,68 @@ fn escape_filter_str(input: &str) -> String {
     input.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Splits a CLI command string into tokens, preserving whitespace inside single- or double-quoted
+/// arguments and unescaping `\"` and `\\` within double quotes.
+fn split_cli_tokens(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => match chars.peek().copied() {
+                    Some('"') => {
+                        chars.next();
+                        current.push('"');
+                    }
+                    Some('\\') => {
+                        chars.next();
+                        current.push('\\');
+                    }
+                    _ => current.push('\\'),
+                },
+                other => current.push(other),
+            },
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                other => {
+                    current.push(other);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quote in CLI command".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
 /// Generic `SuiteWorkbenchHost` adapter wrapping any suite's `Vec<Arc<dyn TableProvider>>`.
 pub struct TableProvidersWorkbenchHost {
     suite_id: &'static str,
@@ -693,27 +755,39 @@ impl SuiteWorkbenchHost for TableProvidersWorkbenchHost {
     fn build_cli_preview(&self, tool_id: &str, query: &GuapQuery, _target: &TargetEnvironment) -> String {
         match &query.filter_expr {
             Some(expr) if !expr.trim().is_empty() => {
-                format!("{} {tool_id} --filter \"{}\"", self.suite_id, expr.replace('"', "\\\""))
+                format!("{} {tool_id} --filter \"{}\"", self.suite_id, escape_filter_str(expr))
             }
             _ => format!("{} {tool_id}", self.suite_id),
         }
     }
 
     fn parse_cli_into_state(&mut self, raw_cli: &str) -> Result<(String, GuapQuery, Vec<String>), String> {
-        let tokens: Vec<&str> = raw_cli.split_whitespace().collect();
+        let tokens = split_cli_tokens(raw_cli)?;
         if tokens.is_empty() {
             return Err("empty CLI command".to_string());
         }
         let mut query = GuapQuery::new();
-        if let Some(pos) = tokens.iter().position(|t| *t == "--filter")
-            && let Some(expr) = tokens.get(pos + 1)
-        {
-            query.filter_expr = Some(expr.trim_matches('"').to_string());
+        let mut filter_value_idx = None;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok == "--filter" {
+                let expr = tokens
+                    .get(idx + 1)
+                    .ok_or_else(|| "missing filter expression after '--filter'".to_string())?;
+                query.filter_expr = Some(expr.clone());
+                filter_value_idx = Some(idx + 1);
+                break;
+            }
+            if let Some(expr) = tok.strip_prefix("--filter=") {
+                query.filter_expr = Some(expr.to_string());
+                break;
+            }
         }
         let tool_id = tokens
             .iter()
-            .find(|t| self.providers.iter().any(|p| p.tool_id() == **t))
-            .map(|s| (*s).to_string())
+            .enumerate()
+            .filter(|(idx, _)| Some(*idx) != filter_value_idx)
+            .find(|(_, t)| self.providers.iter().any(|p| p.tool_id() == t.as_str()))
+            .map(|(_, s)| s.clone())
             .or_else(|| self.providers.first().map(|p| p.tool_id().to_string()))
             .ok_or_else(|| "no providers registered".to_string())?;
         Ok((tool_id, query, Vec::new()))
@@ -1149,5 +1223,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn table_providers_workbench_host_roundtrips_multiword_quoted_and_backslash_filters() {
+        let schema = TableSchema::new(
+            "proc_list",
+            "Processes",
+            vec![
+                ColumnDef::new("pid", "PID", ColumnType::Uint),
+                ColumnDef::new("path", "Path", ColumnType::Text),
+            ],
+        );
+        let provider: Arc<dyn TableProvider> = Arc::new(crate::provider::InMemoryTableProvider::new(
+            "proc_list",
+            "Processes",
+            schema,
+            vec![
+                Row::new(
+                    1,
+                    vec![
+                        CellValue::Uint(500),
+                        CellValue::Text("C:\\Windows\\System32\\svchost.exe".to_string()),
+                    ],
+                ),
+                Row::new(
+                    2,
+                    vec![
+                        CellValue::Uint(2048),
+                        CellValue::Text("C:\\Windows\\System32\\agent.exe".to_string()),
+                    ],
+                ),
+            ],
+        ));
+        let mut host =
+            TableProvidersWorkbenchHost::new("sys2rust", "sys2rust", UiPolicyPosture::ReadOnlyOnly, vec![provider]);
+
+        let filter = r#"pid > 1000 && path contains "C:\\Windows\\System32""#;
+        let query = GuapQuery {
+            filter_expr: Some(filter.to_string()),
+            ..GuapQuery::new()
+        };
+        let cli = host.build_cli_preview("proc_list", &query, &TargetEnvironment::LiveHost);
+        let (parsed_tool, parsed_query, warnings) = host.parse_cli_into_state(&cli).expect("parse preview");
+        assert_eq!(parsed_tool, "proc_list");
+        assert!(warnings.is_empty());
+        assert_eq!(parsed_query.filter_expr.as_deref(), Some(filter));
+
+        let snap = host
+            .execute_readonly_table(&parsed_tool, &parsed_query, &TargetEnvironment::LiveHost)
+            .expect("filter executes cleanly");
+        assert_eq!(snap.data.rows.len(), 1);
+        assert_eq!(snap.data.rows[0].id, 2);
+
+        // Single-quoted and --filter= forms also parse cleanly
+        let (_, sq_query, _) = host
+            .parse_cli_into_state("sys2rust proc_list --filter 'pid > 1000'")
+            .expect("single-quoted filter");
+        assert_eq!(sq_query.filter_expr.as_deref(), Some("pid > 1000"));
+
+        let (_, eq_query, _) = host
+            .parse_cli_into_state("sys2rust proc_list --filter=\"pid > 1000\"")
+            .expect("--filter= syntax");
+        assert_eq!(eq_query.filter_expr.as_deref(), Some("pid > 1000"));
+
+        // Unterminated quotes and missing --filter argument fail with clear errors
+        assert!(
+            host.parse_cli_into_state("sys2rust proc_list --filter \"pid > 1000")
+                .is_err()
+        );
+        assert!(host.parse_cli_into_state("sys2rust proc_list --filter").is_err());
     }
 }

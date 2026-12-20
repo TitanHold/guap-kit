@@ -22,6 +22,9 @@ description = "Shared pure-Rust foundation crates (typed tables, forensic export
 keywords = ["guap", "windows", "forensics", "gui", "mcp"]
 categories = ["command-line-utilities", "gui", "development-tools"]
 
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
 guap-table = { path = "crates/guap-table" }
 guap-export = { path = "crates/guap-export" }

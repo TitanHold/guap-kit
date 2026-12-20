@@ -10,6 +10,9 @@ homepage.workspace = true
 publish = false
 description = "Forensic export formats (CSV, TSV, JSON, JSONL, air-gapped HTML, Markdown) and SHA-256/SHA-512 Merkle chain-of-custody for GUAP suites"
 
+[lints]
+workspace = true
+
 [dependencies]
 guap-table.workspace = true
 chrono.workspace = true
