@@ -18,7 +18,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Ecosystem Hub: https://guap.ca
 [![Workspace: 6 Crates](https://img.shields.io/badge/Workspace-6%20Crates-emerald.svg)](Cargo.toml)
 [![Unsafe Code: Forbidden in Core Crates](https://img.shields.io/badge/%23!%5Bforbid(unsafe_code)%5D-guap--table%20%7C%20export%20%7C%20iced%20%7C%20mcp-blue.svg)](crates/guap-table/src/lib.rs)
 
-**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, `fs2rust`, and `robocopy2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
+**`guap-kit`** provides the shared pure-Rust infrastructure crates powering the GUAP `*2rust` suites (`forensics2rust`, `chrome2rust`, `mail2rust`, `mail2mail`, `android2rust`, `winctl2rust`, `net2rust`, `sys2rust`, `fs2rust`, and `robocopy2rust`). Every downstream domain suite plugs its tabular tools and mutating actions into `guap-kit` once to gain unified **`GuapQuery` filtering**, **7-format RFC-4180/XSS-safe exports**, **SHA-256/512 Merkle Chain-of-Custody manifests**, **virtualized native Win32 & cross-platform Iced GUIs**, and **policy-gated MCP JSON-RPC `2024-11-05` servers**.
 
 ---
 
@@ -75,7 +75,7 @@ guap-kit/
 - **`PolicyGate` & Compensating Rollback (`RollbackSnapshot` / `RollbackStore`)**: Exposes read-only `TableProvider`s (`readOnlyHint: true`, `destructiveHint: false`) alongside `ActionCommand`s (`readOnlyHint: false`, `destructiveHint: true`, `supports_rollback()`, `rollback(&self, snapshot, dry_run)`), enforcing `ReadOnlyOnly` / `forensic_lock` / `validate_write_paths` / `restorable == true` checks and persisting atomic `RollbackStore` snapshots (`in_memory` or `with_dir` with `0700` Unix permissions) without altering `tools/list` counts.
 
 ### 5. `guap-volume`
-- **Evidence-Root Volume Probes**: `probe_volume(path)` reports the volume under a forensic evidence root as a `MountVerification`. Linux callers parse `/proc/mounts` for `ro`, `noatime`, `nodev`, `noexec`, `nosuid` (a best-effort POSIX `statfs(2)` helper exists in source, though macOS is not currently built or supported). On Windows it requires `FILE_READ_ONLY_VOLUME` (`GetVolumeInformationW`) and a write-protected disk (`IOCTL_DISK_IS_WRITABLE` failing with `ERROR_WRITE_PROTECT`). Linux callers keep parsing `/proc/mounts`.
+- **Evidence-Root Volume Probes**: `probe_volume(path)` reports the volume under a forensic evidence root as a `MountVerification`. On Windows it requires `FILE_READ_ONLY_VOLUME` (`GetVolumeInformationW`) and a write-protected disk (`IOCTL_DISK_IS_WRITABLE` failing with `ERROR_WRITE_PROTECT`). On Linux `guap-volume` returns `ProbeError::Unsupported`; Linux callers verify `/proc/mounts` directly for `ro`, `noatime`, `nodev`, `noexec`, `nosuid`. A best-effort macOS `statfs(2)` helper is present in source, though macOS remains unsupported and untested in CI.
 - **Per-Host Policy**: `HostPlatform::required_flags()` and `is_strict_for()` give Runbook #7 one place to decide whether triage may start. Every `unsafe` block carries a `// SAFETY:` note under `#![deny(clippy::undocumented_unsafe_blocks)]`; the probes open volumes with a zero access mask (metadata only).
 
 ---
@@ -118,7 +118,7 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 
 See the flagship [GUAP Roadmap](https://github.com/TitanHold/guap/blob/main/ROADMAP.md) for the full ecosystem schedule:
 
-- **Implemented (`guap-table`, `guap-export`, `guap-mcp`, `guap-volume`):** `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging, `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) forensic lock under `--profile usb-forensics`, cross-platform host evidence-root volume verification (`guap-volume`), and pre-boot-to-USB dual SHA-256 + SHA-512 Merkle `CustodyManifest` chaining.
+- **Implemented (`guap-table`, `guap-export`, `guap-mcp`, `guap-volume`):** `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging, `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) forensic lock under `--profile usb-forensics`, Windows host evidence-root volume verification via `guap-volume` (Linux callers use `/proc/mounts` because `guap-volume` returns `ProbeError::Unsupported` on Linux; a best-effort macOS `statfs` helper is present in source but unsupported/untested in CI), and pre-boot-to-USB dual SHA-256 + SHA-512 Merkle `CustodyManifest` chaining.
 - **Planned (`guap-gui-win32`, `guap-gui-iced`):** Profile-compatibility and `RO PASS` mount indicators inside desktop workbench views.
 
 ---

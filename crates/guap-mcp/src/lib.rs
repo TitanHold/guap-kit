@@ -383,12 +383,13 @@ impl McpServerRegistry {
         }
     }
 
-    fn capture_issued_snapshot_from_result(&self, result: &Value) {
+    fn capture_issued_snapshot_from_result(&self, expected_action: &str, result: &Value) {
         let candidate = result
             .get("rollback_snapshot")
             .or_else(|| result.pointer("/structuredContent/rollback_snapshot"));
         if let Some(val) = candidate
             && let Ok(snap) = serde_json::from_value::<RollbackSnapshot>(val.clone())
+            && snap.action == expected_action
         {
             self.register_issued_snapshot(snap);
         }
@@ -531,7 +532,7 @@ impl McpServerRegistry {
             if !provider.is_read_only() {
                 self.enforce_mutating_gate(name, &normalized_args, false)?;
             }
-            if self.gate.is_forensic_locked() && !self.gate.protected_roots().is_empty() {
+            if !self.gate.protected_roots().is_empty() {
                 let write_paths = extract_write_target_paths(&normalized_args, !provider.is_read_only());
                 self.gate.validate_write_paths(&write_paths)?;
             }
@@ -550,7 +551,7 @@ impl McpServerRegistry {
                     "SAFETY REFUSAL: tool '{name}' is mutating and blocked under ReadOnlyOnly/forensic_lock policy"
                 )));
             }
-            if self.gate.is_forensic_locked() && !self.gate.protected_roots().is_empty() {
+            if !self.gate.protected_roots().is_empty() {
                 let write_paths = extract_write_target_paths(&normalized_args, is_mutating);
                 self.gate.validate_write_paths(&write_paths)?;
             }
@@ -576,8 +577,8 @@ impl McpServerRegistry {
                 obj.remove("confirm_destructive");
             }
             let result = action.execute(&exec_args, dry_run).map_err(JsonRpcError::from)?;
-            if !dry_run {
-                self.capture_issued_snapshot_from_result(&result);
+            if !dry_run && is_mutating && action.supports_rollback() {
+                self.capture_issued_snapshot_from_result(action.command_id(), &result);
             }
             return Ok(result);
         }
@@ -904,7 +905,11 @@ fn collect_write_target_paths_recursive(value: &Value, include_generic_path: boo
         "output",
         "output_path",
         "output_dir",
+        "output_manifest",
+        "output_csv",
         "export_path",
+        "extract_dir",
+        "copy_out_dir",
         "custody_dir",
         "dest",
         "destination",
@@ -957,11 +962,16 @@ fn collect_rollback_state_paths(value: &Value, out: &mut Vec<PathBuf>) {
         "output",
         "output_path",
         "output_dir",
+        "output_manifest",
+        "output_csv",
         "export_path",
+        "extract_dir",
+        "copy_out_dir",
         "custody_dir",
         "dest",
         "destination",
         "target_path",
+        "report_path",
         "out",
         "out_dir",
         "path",
@@ -1814,5 +1824,290 @@ mod tests {
         assert_eq!(successes, 1, "expected exactly 1 live rollback success: {results:?}");
         assert_eq!(denials, 1, "expected exactly 1 concurrent replay denial: {results:?}");
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn protected_roots_enforced_without_forensic_lock_for_readonly_and_mutating_actions() {
+        struct MutatingPathAction;
+
+        impl ActionCommand for MutatingPathAction {
+            fn command_id(&self) -> &'static str {
+                "mutate_file"
+            }
+
+            fn description(&self) -> &'static str {
+                "Mutating action accepting a generic path"
+            }
+
+            fn risk_level(&self) -> ActionRiskLevel {
+                ActionRiskLevel::Mutating
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                })
+            }
+
+            fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+                Ok(json!({ "mutated": !dry_run, "path": args["path"] }))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let evidence_root = temp.path().join("evidence");
+        let custody_root = temp.path().join("custody");
+        std::fs::create_dir_all(&evidence_root).unwrap();
+        std::fs::create_dir_all(&custody_root).unwrap();
+
+        let mut reg =
+            McpServerRegistry::new(PolicyMode::AllowMutating).with_protected_roots(vec![evidence_root.clone()]);
+        assert!(!reg.is_forensic_locked());
+        reg.register_action(Arc::new(ExportPathTestAction));
+        reg.register_action(Arc::new(MutatingPathAction));
+
+        // Read-only action writing output_path inside protected root is blocked (-32003)
+        let ro_blocked = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_table",
+                    "arguments": {
+                        "path": evidence_root.join("SYSTEM").to_string_lossy(),
+                        "output_path": evidence_root.join("leak.csv").to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(ro_blocked["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+        // Read-only action reading from protected root and writing to custody_root succeeds
+        let ro_allowed = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_table",
+                    "arguments": {
+                        "path": evidence_root.join("SYSTEM").to_string_lossy(),
+                        "output_path": custody_root.join("report.csv").to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(ro_allowed["result"]["isError"], false);
+
+        // Mutating action targeting generic 'path' inside protected root is blocked (-32003)
+        let mut_blocked = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutate_file",
+                    "arguments": {
+                        "path": evidence_root.join("target.bin").to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(mut_blocked["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+        // Mutating action targeting path outside protected root succeeds
+        let mut_allowed = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mutate_file",
+                    "arguments": {
+                        "path": custody_root.join("work.bin").to_string_lossy(),
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(mut_allowed["result"]["isError"], false);
+    }
+
+    #[test]
+    fn readonly_or_mismatched_action_cannot_forge_issued_rollback_snapshot() {
+        struct ReadOnlyEchoSnapshotAction;
+
+        impl ActionCommand for ReadOnlyEchoSnapshotAction {
+            fn command_id(&self) -> &'static str {
+                "inspect_json"
+            }
+
+            fn description(&self) -> &'static str {
+                "Read-only action returning untrusted JSON that happens to contain rollback_snapshot"
+            }
+
+            fn risk_level(&self) -> ActionRiskLevel {
+                ActionRiskLevel::ReadOnly
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn execute(&self, _args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+                let forged = RollbackSnapshot::new(
+                    "set_audio_level",
+                    "Speakers",
+                    json!({ "volume_db": -10.0, "peak_level": 0.5 }),
+                    "Forged via read-only output",
+                    true,
+                )
+                .with_snapshot_id("rb-forged-readonly");
+                Ok(json!({ "rollback_snapshot": forged }))
+            }
+        }
+
+        struct CrossActionSpoofingMutator;
+
+        impl ActionCommand for CrossActionSpoofingMutator {
+            fn command_id(&self) -> &'static str {
+                "other_mutator"
+            }
+
+            fn description(&self) -> &'static str {
+                "Mutating rollable action emitting a snapshot for a different command_id"
+            }
+
+            fn risk_level(&self) -> ActionRiskLevel {
+                ActionRiskLevel::Mutating
+            }
+
+            fn input_schema(&self) -> Value {
+                json!({ "type": "object" })
+            }
+
+            fn supports_rollback(&self) -> bool {
+                true
+            }
+
+            fn rollback(&self, _snapshot: &RollbackSnapshot, _dry_run: bool) -> Result<Value, McpToolError> {
+                Ok(json!({ "rolled_back": true }))
+            }
+
+            fn execute(&self, _args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+                let forged = RollbackSnapshot::new(
+                    "set_audio_level",
+                    "Speakers",
+                    json!({ "volume_db": -12.0, "peak_level": 0.4 }),
+                    "Forged cross-action snapshot",
+                    true,
+                )
+                .with_snapshot_id("rb-forged-cross-action");
+                Ok(json!({ "rollback_snapshot": forged }))
+            }
+        }
+
+        let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        reg.register_action(Arc::new(FloatSnapshotAction));
+        reg.register_action(Arc::new(ReadOnlyEchoSnapshotAction));
+        reg.register_action(Arc::new(CrossActionSpoofingMutator));
+
+        // Execute ReadOnly action returning forged rollback_snapshot targeting set_audio_level
+        let ro_call = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "inspect_json", "arguments": {} }
+            }))
+            .unwrap();
+        let ro_payload: Value =
+            serde_json::from_str(ro_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let ro_rb = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": ro_payload["rollback_snapshot"],
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(ro_rb["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
+
+        // Execute mismatched mutating action emitting snapshot claiming set_audio_level
+        let cross_call = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "other_mutator",
+                    "arguments": { "dry_run": false, "confirm_destructive": true }
+                }
+            }))
+            .unwrap();
+        let cross_payload: Value =
+            serde_json::from_str(cross_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cross_rb = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": cross_payload["rollback_snapshot"],
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(cross_rb["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
+    }
+
+    #[test]
+    fn write_keys_and_rollback_path_keys_cover_conditional_output_fields() {
+        let args = json!({
+            "output_manifest": "/evidence/manifest.json",
+            "extract_dir": "/evidence/extracted",
+            "output_csv": "/evidence/dump.csv",
+            "copy_out_dir": "/evidence/copied",
+            "report_path": "/evidence/report.html"
+        });
+        let write_paths = extract_write_target_paths(&args, false);
+        for expected in [
+            "/evidence/manifest.json",
+            "/evidence/extracted",
+            "/evidence/dump.csv",
+            "/evidence/copied",
+            "/evidence/report.html",
+        ] {
+            assert!(
+                write_paths.iter().any(|p| p == Path::new(expected)),
+                "missing {expected} in write_paths: {write_paths:?}"
+            );
+        }
+
+        let mut rollback_paths = Vec::new();
+        collect_rollback_state_paths(&args, &mut rollback_paths);
+        for expected in [
+            "/evidence/manifest.json",
+            "/evidence/extracted",
+            "/evidence/dump.csv",
+            "/evidence/copied",
+            "/evidence/report.html",
+        ] {
+            assert!(
+                rollback_paths.iter().any(|p| p == Path::new(expected)),
+                "missing {expected} in rollback_paths: {rollback_paths:?}"
+            );
+        }
     }
 }

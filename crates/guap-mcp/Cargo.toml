@@ -10,6 +10,9 @@ homepage.workspace = true
 publish = false
 description = "Reusable MCP JSON-RPC 2.0 (2024-11-05) stdio registry exposing guap-table providers and policy-gated ActionCommands"
 
+[lints]
+workspace = true
+
 [dependencies]
 guap-table.workspace = true
 anyhow.workspace = true

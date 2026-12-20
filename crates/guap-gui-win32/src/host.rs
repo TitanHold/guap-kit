@@ -1370,10 +1370,15 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
                 let suite = st.host().suite_id().to_string();
                 let tool_id = st.state().shell.selected_tool.clone();
                 if !tool_id.is_empty() {
-                    let cli = format!("{suite} {tool_id} --filter \"{qtext}\"");
                     if qtext.trim().is_empty() {
-                        st.dispatch(GuapShellAction::RefreshActiveTool);
+                        if st.state().shell.query_text.trim().is_empty() {
+                            st.dispatch(GuapShellAction::RefreshActiveTool);
+                        } else {
+                            st.dispatch(GuapShellAction::ApplyCliString(format!("{suite} {tool_id}")));
+                        }
                     } else {
+                        let escaped = qtext.replace('\\', "\\\\").replace('"', "\\\"");
+                        let cli = format!("{suite} {tool_id} --filter \"{escaped}\"");
                         st.dispatch(GuapShellAction::ApplyCliString(cli));
                     }
                 }

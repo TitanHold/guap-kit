@@ -10,6 +10,9 @@ homepage.workspace = true
 publish = false
 description = "Typed table schemas, streaming filter/sort/regex, GuapQuery parser, and TableTextCompare diff engine for GUAP suites"
 
+[lints]
+workspace = true
+
 [dependencies]
 chrono.workspace = true
 regex.workspace = true
