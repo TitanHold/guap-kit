@@ -339,6 +339,7 @@ pub struct McpServerRegistry {
     tables: BTreeMap<String, Arc<dyn TableProvider>>,
     actions: BTreeMap<String, Arc<dyn ActionCommand>>,
     issued_snapshots: std::sync::Mutex<BTreeMap<String, RollbackSnapshot>>,
+    rollback_store: Arc<RollbackStore>,
 }
 
 impl Default for McpServerRegistry {
@@ -356,6 +357,7 @@ impl McpServerRegistry {
             tables: BTreeMap::new(),
             actions: BTreeMap::new(),
             issued_snapshots: std::sync::Mutex::new(BTreeMap::new()),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
     }
 
@@ -368,13 +370,31 @@ impl McpServerRegistry {
             tables: BTreeMap::new(),
             actions: BTreeMap::new(),
             issued_snapshots: std::sync::Mutex::new(BTreeMap::new()),
+            rollback_store: Arc::new(RollbackStore::in_memory()),
         }
+    }
+
+    /// Attaches a [`RollbackStore`] (such as [`RollbackStore::with_dir`]) so server-issued
+    /// rollback snapshots persist across processes and are atomically single-use.
+    pub fn with_rollback_store(mut self, rollback_store: Arc<RollbackStore>) -> Self {
+        self.rollback_store = rollback_store;
+        self
     }
 
     /// Explicitly registers a trusted server-side [`RollbackSnapshot`] (for example, reloaded
     /// from a verified [`RollbackStore`]) so live `guap/rollback` may authenticate it.
     pub fn register_issued_snapshot(&self, snapshot: RollbackSnapshot) {
         if snapshot.restorable && !snapshot.snapshot_id.trim().is_empty() {
+            if self.rollback_store.storage_dir().is_some()
+                && let Err(err) = self.rollback_store.record(snapshot.clone())
+            {
+                tracing::warn!(
+                    snapshot_id = %snapshot.snapshot_id,
+                    error = %err,
+                    "failed persisting issued rollback snapshot to rollback store"
+                );
+                return;
+            }
             let mut guard = self
                 .issued_snapshots
                 .lock()
@@ -647,18 +667,42 @@ impl McpServerRegistry {
                 .issued_snapshots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let verified = guard
-                .get(&snapshot.snapshot_id)
-                .is_some_and(|recorded| recorded == &snapshot);
+            // Atomically consume the server-issued snapshot before releasing the lock so two
+            // concurrent live rollback requests (within this process or across processes when a
+            // directory-backed RollbackStore is attached) can never replay the same snapshot.
+            let verified = if self.rollback_store.storage_dir().is_some() {
+                let mem_ok = guard
+                    .get(&snapshot.snapshot_id)
+                    .is_none_or(|recorded| recorded == &snapshot);
+                if !mem_ok {
+                    false
+                } else {
+                    let consumed = self.rollback_store.consume_if_matches(&snapshot).map_err(|err| {
+                        JsonRpcError::policy_denied(format!(
+                            "SAFETY REFUSAL: failed verifying persisted rollback snapshot '{}': {err}",
+                            snapshot.snapshot_id
+                        ))
+                    })?;
+                    if consumed {
+                        guard.remove(&snapshot.snapshot_id);
+                    }
+                    consumed
+                }
+            } else {
+                let ok = guard
+                    .get(&snapshot.snapshot_id)
+                    .is_some_and(|recorded| recorded == &snapshot);
+                if ok {
+                    guard.remove(&snapshot.snapshot_id);
+                }
+                ok
+            };
             if !verified {
                 return Err(JsonRpcError::policy_denied(format!(
                     "SAFETY REFUSAL: rollback snapshot '{}' was not issued by this server or was modified",
                     snapshot.snapshot_id
                 )));
             }
-            // Atomically consume the server-issued snapshot before releasing the lock so two
-            // concurrent live rollback requests can never replay the same snapshot.
-            guard.remove(&snapshot.snapshot_id);
         }
 
         action.rollback(&snapshot, dry_run).map_err(JsonRpcError::from)
@@ -2108,6 +2152,93 @@ mod tests {
                 rollback_paths.iter().any(|p| p == Path::new(expected)),
                 "missing {expected} in rollback_paths: {rollback_paths:?}"
             );
+        }
+    }
+
+    #[test]
+    fn guap_rollback_persists_and_consumes_single_use_across_registries_sharing_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let store_a = Arc::new(RollbackStore::with_dir(tmp.path()).unwrap());
+        let mut reg_a = McpServerRegistry::new(PolicyMode::AllowMutating).with_rollback_store(store_a);
+        reg_a.register_action(Arc::new(FloatSnapshotAction));
+
+        // Open instance B *before* A executes so it does not rely on preloading in with_dir().
+        let store_b = Arc::new(RollbackStore::with_dir(tmp.path()).unwrap());
+        let mut reg_b = McpServerRegistry::new(PolicyMode::AllowMutating).with_rollback_store(store_b);
+        reg_b.register_action(Arc::new(FloatSnapshotAction));
+
+        let call_resp = reg_a
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_audio_level",
+                    "arguments": {
+                        "target": "Speakers",
+                        "dry_run": false,
+                        "confirm_destructive": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(call_resp["result"]["isError"], json!(false));
+        let parsed: Value = serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snap = parsed["rollback_snapshot"].clone();
+
+        // Tampered snapshot on instance B is rejected (-32003) without consuming the real snapshot.
+        let mut tampered = snap.clone();
+        tampered["before_state"]["peak_level"] = json!(0.77);
+        let tampered_resp = reg_b
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": tampered,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(tampered_resp["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
+
+        // Legitimate snapshot succeeds once on instance B.
+        let ok_resp = reg_b
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "guap/rollback",
+                "params": {
+                    "snapshot": snap,
+                    "dry_run": false,
+                    "confirm_destructive": true
+                }
+            }))
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], json!(false));
+        assert_eq!(ok_resp["result"]["structuredContent"]["rolled_back"], json!(true));
+
+        // Replay on instance B, instance A (which still had it cached in memory), and fresh instance C all fail (-32003).
+        let store_c = Arc::new(RollbackStore::with_dir(tmp.path()).unwrap());
+        let mut reg_c = McpServerRegistry::new(PolicyMode::AllowMutating).with_rollback_store(store_c);
+        reg_c.register_action(Arc::new(FloatSnapshotAction));
+
+        for (idx, reg) in [&reg_b, &reg_a, &reg_c].into_iter().enumerate() {
+            let replay = reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 10 + idx as u64,
+                    "method": "guap/rollback",
+                    "params": {
+                        "snapshot": snap,
+                        "dry_run": false,
+                        "confirm_destructive": true
+                    }
+                }))
+                .unwrap();
+            assert_eq!(replay["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
         }
     }
 }

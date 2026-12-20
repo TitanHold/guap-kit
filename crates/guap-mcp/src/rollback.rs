@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ use crate::McpToolError;
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SNAPSHOT_ID_LEN: usize = 128;
+const MAX_ROLLBACK_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const ROLLBACK_FILE_SUFFIX: &str = ".rollback.json";
 
 /// Canonical rollback receipt shared by GUAP domain suites and `guap-router`.
@@ -106,8 +107,10 @@ impl RollbackStore {
     /// persisted as `<dir>/<snapshot_id>.rollback.json`.
     pub fn with_dir(dir: impl Into<PathBuf>) -> Result<Self, McpToolError> {
         let dir = dir.into();
+        ensure_dir_not_symlink(&dir)?;
         fs::create_dir_all(&dir)
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed creating rollback store directory: {e}")))?;
+        ensure_dir_not_symlink(&dir)?;
 
         #[cfg(unix)]
         {
@@ -122,9 +125,15 @@ impl RollbackStore {
             .map_err(|e| McpToolError::ExecutionFailed(format!("failed reading rollback store directory: {e}")))?;
 
         for entry_res in read_dir {
-            let entry = entry_res.map_err(|e| {
-                McpToolError::ExecutionFailed(format!("failed iterating rollback store directory: {e}"))
-            })?;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(McpToolError::ExecutionFailed(format!(
+                        "failed iterating rollback store directory: {e}"
+                    )));
+                }
+            };
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -133,9 +142,10 @@ impl RollbackStore {
                 continue;
             }
             let expected_stem = name.strip_suffix(ROLLBACK_FILE_SUFFIX).unwrap_or(name);
-            let bytes = fs::read(&path).map_err(|e| {
-                McpToolError::ExecutionFailed(format!("failed reading rollback snapshot '{}': {e}", name))
-            })?;
+            let Some(bytes) = read_snapshot_file_no_symlink(&path, name)? else {
+                // Another process unlinked this snapshot mid-iteration; skip cleanly.
+                continue;
+            };
             let snapshot: RollbackSnapshot = serde_json::from_slice(&bytes)?;
             validate_snapshot_id(&snapshot.snapshot_id)?;
             if snapshot.snapshot_id != expected_stem {
@@ -173,7 +183,9 @@ impl RollbackStore {
             .map_err(|_| McpToolError::ExecutionFailed("rollback store lock poisoned".to_string()))?;
 
         if let Some(ref dir) = self.dir {
+            ensure_dir_not_symlink(dir)?;
             let target_path = dir.join(format!("{}{ROLLBACK_FILE_SUFFIX}", snapshot.snapshot_id));
+            ensure_snapshot_not_symlink_if_present(&target_path, &snapshot.snapshot_id)?;
             let payload = serde_json::to_vec_pretty(&snapshot)?;
             write_file_atomic(dir, &target_path, &snapshot.snapshot_id, &payload)?;
         }
@@ -195,11 +207,9 @@ impl RollbackStore {
         }
 
         if let Some(ref dir) = self.dir {
+            ensure_dir_not_symlink(dir)?;
             let path = dir.join(format!("{snapshot_id}{ROLLBACK_FILE_SUFFIX}"));
-            if path.is_file() {
-                let bytes = fs::read(&path).map_err(|e| {
-                    McpToolError::ExecutionFailed(format!("failed reading rollback snapshot '{snapshot_id}': {e}"))
-                })?;
+            if let Some(bytes) = read_snapshot_file_no_symlink(&path, snapshot_id)? {
                 let snapshot: RollbackSnapshot = serde_json::from_slice(&bytes)?;
                 if snapshot.snapshot_id != snapshot_id {
                     return Err(McpToolError::ExecutionFailed(format!(
@@ -253,15 +263,83 @@ impl RollbackStore {
             .map_err(|_| McpToolError::ExecutionFailed("rollback store lock poisoned".to_string()))?;
 
         if let Some(ref dir) = self.dir {
+            ensure_dir_not_symlink(dir)?;
             let path = dir.join(format!("{snapshot_id}{ROLLBACK_FILE_SUFFIX}"));
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| {
-                    McpToolError::ExecutionFailed(format!("failed deleting rollback snapshot '{snapshot_id}': {e}"))
-                })?;
+            ensure_snapshot_not_symlink_if_present(&path, snapshot_id)?;
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(McpToolError::ExecutionFailed(format!(
+                    "failed deleting rollback snapshot '{snapshot_id}': {err}"
+                )));
             }
         }
 
         Ok(guard.remove(snapshot_id))
+    }
+
+    /// Verifies exact equality against memory or disk and atomically consumes the snapshot.
+    ///
+    /// When directory-backed, unlinking `<dir>/<snapshot_id>.rollback.json` provides the
+    /// cross-process single-use claim: returns `Ok(true)` only for the single caller whose
+    /// `remove_file` succeeds, and `Ok(false)` if missing, mismatched, or already consumed
+    /// by another process.
+    pub fn consume_if_matches(&self, snapshot: &RollbackSnapshot) -> Result<bool, McpToolError> {
+        validate_snapshot_id(&snapshot.snapshot_id)?;
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| McpToolError::ExecutionFailed("rollback store lock poisoned".to_string()))?;
+
+        if let Some(ref dir) = self.dir {
+            ensure_dir_not_symlink(dir)?;
+            let path = dir.join(format!("{}{ROLLBACK_FILE_SUFFIX}", snapshot.snapshot_id));
+            let Some(bytes) = read_snapshot_file_no_symlink(&path, &snapshot.snapshot_id)? else {
+                guard.remove(&snapshot.snapshot_id);
+                return Ok(false);
+            };
+            let disk_snapshot: RollbackSnapshot = serde_json::from_slice(&bytes)?;
+            if disk_snapshot.snapshot_id != snapshot.snapshot_id {
+                return Err(McpToolError::ExecutionFailed(format!(
+                    "rollback snapshot ID mismatch in '{}': expected '{}', found '{}'",
+                    path.display(),
+                    snapshot.snapshot_id,
+                    disk_snapshot.snapshot_id
+                )));
+            }
+            if let Some(mem_snapshot) = guard.get(&snapshot.snapshot_id)
+                && mem_snapshot != &disk_snapshot
+            {
+                return Ok(false);
+            }
+            if &disk_snapshot != snapshot {
+                return Ok(false);
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    guard.remove(&snapshot.snapshot_id);
+                    Ok(true)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    guard.remove(&snapshot.snapshot_id);
+                    Ok(false)
+                }
+                Err(err) => Err(McpToolError::ExecutionFailed(format!(
+                    "failed consuming rollback snapshot '{}': {err}",
+                    snapshot.snapshot_id
+                ))),
+            }
+        } else {
+            let matches = guard
+                .get(&snapshot.snapshot_id)
+                .is_some_and(|recorded| recorded == snapshot);
+            if matches {
+                guard.remove(&snapshot.snapshot_id);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
     }
 
     /// Returns the number of indexed snapshots.
@@ -277,6 +355,105 @@ impl RollbackStore {
     pub fn is_empty(&self) -> Result<bool, McpToolError> {
         Ok(self.len()? == 0)
     }
+}
+
+fn ensure_dir_not_symlink(dir: &Path) -> Result<(), McpToolError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(McpToolError::PolicyDenied(format!(
+                    "refusing to use symlinked or non-directory rollback store path '{}'",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(McpToolError::ExecutionFailed(format!(
+            "failed inspecting rollback store directory '{}': {err}",
+            dir.display()
+        ))),
+    }
+}
+
+fn ensure_snapshot_not_symlink_if_present(path: &Path, label: &str) -> Result<(), McpToolError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => Err(McpToolError::PolicyDenied(
+            format!("refusing to access symlinked or non-regular rollback snapshot '{label}'"),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(McpToolError::ExecutionFailed(format!(
+            "failed inspecting rollback snapshot '{label}': {err}"
+        ))),
+    }
+}
+
+fn read_snapshot_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>, McpToolError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(McpToolError::ExecutionFailed(format!(
+                "failed inspecting rollback snapshot '{label}': {err}"
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(McpToolError::PolicyDenied(format!(
+            "refusing to read symlinked or non-regular rollback snapshot '{label}'"
+        )));
+    }
+    if meta.len() > MAX_ROLLBACK_FILE_BYTES {
+        return Err(McpToolError::ExecutionFailed(format!(
+            "rollback snapshot '{label}' exceeds maximum size of {MAX_ROLLBACK_FILE_BYTES} bytes"
+        )));
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(McpToolError::ExecutionFailed(format!(
+                "failed opening rollback snapshot '{label}': {err}"
+            )));
+        }
+    };
+    let opened_meta = file.metadata().map_err(|err| {
+        McpToolError::ExecutionFailed(format!("failed inspecting opened rollback snapshot '{label}': {err}"))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(McpToolError::PolicyDenied(format!(
+            "refusing to read non-regular rollback snapshot '{label}'"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return Err(McpToolError::PolicyDenied(format!(
+                "rollback snapshot '{label}' changed during open"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    match file
+        .take(MAX_ROLLBACK_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(McpToolError::ExecutionFailed(format!(
+                "failed reading rollback snapshot '{label}': {err}"
+            )));
+        }
+    }
+    if bytes.len() as u64 > MAX_ROLLBACK_FILE_BYTES {
+        return Err(McpToolError::ExecutionFailed(format!(
+            "rollback snapshot '{label}' exceeds maximum size of {MAX_ROLLBACK_FILE_BYTES} bytes"
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 fn validate_snapshot_id(snapshot_id: &str) -> Result<(), McpToolError> {
@@ -548,5 +725,82 @@ mod tests {
             leftover_temps.is_empty(),
             "unexpected leftover temp files: {leftover_temps:?}"
         );
+    }
+
+    #[test]
+    fn rollback_store_remove_missing_is_noop_and_consume_if_matches_is_single_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_a = RollbackStore::with_dir(tmp.path()).unwrap();
+        let store_b = RollbackStore::with_dir(tmp.path()).unwrap();
+
+        assert!(store_a.remove("rb-does-not-exist").unwrap().is_none());
+
+        let snap = RollbackSnapshot::new("set_cfg", "target", json!({ "v": 1 }), "restore", true)
+            .with_snapshot_id("rb-consume-001");
+        store_a.record(snap.clone()).unwrap();
+
+        let mut tampered = snap.clone();
+        tampered.before_state = json!({ "v": 999 });
+        assert!(!store_b.consume_if_matches(&tampered).unwrap());
+        assert!(tmp.path().join("rb-consume-001.rollback.json").is_file());
+
+        // First consumer succeeds; second consumer (same or other store) fails closed.
+        assert!(store_b.consume_if_matches(&snap).unwrap());
+        assert!(!store_b.consume_if_matches(&snap).unwrap());
+        assert!(!store_a.consume_if_matches(&snap).unwrap());
+        assert!(!tmp.path().join("rb-consume-001.rollback.json").exists());
+    }
+
+    #[test]
+    fn rollback_store_rejects_oversized_snapshot_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RollbackStore::with_dir(tmp.path()).unwrap();
+        let oversized = tmp.path().join("rb-too-big.rollback.json");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_ROLLBACK_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(store.get("rb-too-big").is_err());
+        assert!(RollbackStore::with_dir(tmp.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_store_rejects_symlinked_dir_and_snapshot_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real_rb");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link_rb");
+        symlink(&real_dir, &link_dir).unwrap();
+        assert!(matches!(
+            RollbackStore::with_dir(&link_dir),
+            Err(McpToolError::PolicyDenied(_))
+        ));
+
+        let outside_file = tmp.path().join("outside.rollback.json");
+        let snap = RollbackSnapshot::new("act", "tgt", json!({}), "hint", true).with_snapshot_id("rb-sym");
+        fs::write(&outside_file, serde_json::to_vec_pretty(&snap).unwrap()).unwrap();
+        let link_file = real_dir.join("rb-sym.rollback.json");
+        symlink(&outside_file, &link_file).unwrap();
+
+        assert!(matches!(
+            RollbackStore::with_dir(&real_dir),
+            Err(McpToolError::PolicyDenied(_))
+        ));
+
+        // Open an empty sibling dir, then drop a symlinked snapshot file in afterwards.
+        let clean_dir = tmp.path().join("clean_rb");
+        let store = RollbackStore::with_dir(&clean_dir).unwrap();
+        let late_link = clean_dir.join("rb-sym.rollback.json");
+        symlink(&outside_file, &late_link).unwrap();
+        assert!(matches!(store.get("rb-sym"), Err(McpToolError::PolicyDenied(_))));
+        assert!(matches!(
+            store.consume_if_matches(&snap),
+            Err(McpToolError::PolicyDenied(_))
+        ));
+        assert!(matches!(store.remove("rb-sym"), Err(McpToolError::PolicyDenied(_))));
+        assert!(outside_file.is_file());
     }
 }
