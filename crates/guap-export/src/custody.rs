@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use guap_table::TargetProfile;
@@ -9,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::ExportError;
+
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Hardware/OS mount verification metadata captured in forensic profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +25,9 @@ pub struct MountVerification {
 impl MountVerification {
     /// Returns true when read-only verification succeeded and all strict forensic
     /// mount flags (`ro`, `noatime`, `nodev`, `noexec`, `nosuid`) are present.
+    ///
+    /// Note: this check evaluates Unix mount flags only. On Windows, prefer
+    /// `guap_volume::is_strict_for` to verify read-only volume and disk write-protection state.
     pub fn has_strict_forensic_flags(&self) -> bool {
         if !self.is_read_only_verified {
             return false;
@@ -138,10 +144,35 @@ pub fn sha512_hex(data: &[u8]) -> String {
     encode_hex_lower(&Sha512::digest(data))
 }
 
-/// Stream-hash a file in 64 KiB chunks into simultaneous SHA-256 and SHA-512 digests
-/// so multi-gigabyte artifacts (such as GGUF models) never cause OOM spikes.
+/// Stream-hash a regular file (rejecting symlinks and special files) in 64 KiB chunks into
+/// simultaneous SHA-256 and SHA-512 digests so multi-gigabyte artifacts (such as GGUF models)
+/// never cause OOM spikes.
 pub fn hash_file_streaming(path: &Path) -> Result<(u64, String, String), ExportError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ExportError::CustodyVerification(format!(
+            "refusing to hash symlinked or non-regular file '{}'",
+            path.display()
+        )));
+    }
     let mut file = File::open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        return Err(ExportError::CustodyVerification(format!(
+            "refusing to hash non-regular file '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return Err(ExportError::CustodyVerification(format!(
+                "file '{}' changed while opening for custody hash",
+                path.display()
+            )));
+        }
+    }
     let mut hasher_256 = Sha256::new();
     let mut hasher_512 = Sha512::new();
     let mut buf = [0u8; 65_536];
@@ -526,12 +557,38 @@ pub fn verify_custody_manifest_with_mode(
     Ok(())
 }
 
-pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> Result<(), ExportError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+fn ensure_not_symlink_if_present(path: &Path, label: &str) -> Result<(), ExportError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ExportError::CustodyVerification(format!(
+            "refusing to write {label} through symbolic link '{}'",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
+}
+
+pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> Result<(), ExportError> {
+    let parent_dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            fs::create_dir_all(parent)?;
+            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    ensure_not_symlink_if_present(path, "custody manifest")?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err(ExportError::CustodyVerification(format!(
+            "refusing to overwrite non-regular custody manifest '{}'",
+            path.display()
+        )));
+    }
+
     let json = if manifest.custody_version.is_some_and(|v| v >= 2) {
         let mut sealed = manifest.clone();
         sealed.seal_envelope();
@@ -539,8 +596,49 @@ pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> R
     } else {
         serde_json::to_vec_pretty(manifest)?
     };
-    fs::write(path, json)?;
-    Ok(())
+
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        ExportError::CustodyVerification(format!("invalid custody manifest path '{}'", path.display()))
+    })?;
+
+    for _ in 0..64 {
+        let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+        let nonce = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(seq.wrapping_mul(1442695040888963407));
+        let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}.{nonce:016x}", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(mut file) => {
+                let write_res = file.write_all(&json).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                if let Err(err) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(io::Error::other(format!(
+        "failed to create unique temporary file for custody manifest in '{}'",
+        parent_dir.display()
+    ))
+    .into())
 }
 
 #[cfg(test)]
@@ -658,5 +756,43 @@ mod tests {
         assert_eq!(deserialized.target_profile, TargetProfile::LiveHost);
         assert!(deserialized.edge_case_flags.is_empty());
         verify_custody_manifest(&deserialized).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_streaming_and_write_manifest_reject_symlinks_and_set_0600() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real.bin");
+        fs::write(&target, b"evidence").unwrap();
+        let link = tmp.path().join("link.bin");
+        symlink(&target, &link).unwrap();
+
+        assert!(matches!(
+            hash_file_streaming(&link),
+            Err(ExportError::CustodyVerification(_))
+        ));
+
+        let leaves = vec![CustodyLeaf {
+            index: 0,
+            path: "real.bin".to_string(),
+            size_bytes: 8,
+            sha256: sha256_hex(b"evidence"),
+            sha512: sha512_hex(b"evidence"),
+        }];
+        let manifest = try_build_custody_manifest("guap-test", "0.1.0", leaves).unwrap();
+
+        let manifest_path = tmp.path().join("manifest.custody.json");
+        write_custody_manifest_json(&manifest, &manifest_path).unwrap();
+        let mode = fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let manifest_link = tmp.path().join("manifest_link.custody.json");
+        symlink(&target, &manifest_link).unwrap();
+        assert!(matches!(
+            write_custody_manifest_json(&manifest, &manifest_link),
+            Err(ExportError::CustodyVerification(_))
+        ));
     }
 }
