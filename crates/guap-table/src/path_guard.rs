@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_SYMLINK_DEPTH: usize = 16;
+const MAX_SYMLINK_DEPTH: usize = 64;
 
 /// Error returned when a path cannot be safely resolved for containment checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +74,37 @@ pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
 /// [`PathResolutionError`] instead of silently falling back to lexical normalization
 /// when a symlink chain exceeds [`MAX_SYMLINK_DEPTH`] or cannot be read.
 pub fn try_canonicalize_or_normalize(path: &Path) -> Result<PathBuf, PathResolutionError> {
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = strip_windows_prefix_for_resolution(path) {
+            // Preserve verbatim `\\?\` for >260-char existing paths when canonicalize succeeds directly.
+            let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+            if raw.starts_with(r"\\?\")
+                && let Ok(canon) = fs::canonicalize(path)
+            {
+                return Ok(canon);
+            }
+            return try_canonicalize_or_normalize_depth(&stripped, 0);
+        }
+    }
     try_canonicalize_or_normalize_depth(path, 0)
+}
+
+#[cfg(windows)]
+fn strip_windows_prefix_for_resolution(path: &Path) -> Option<PathBuf> {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    if raw.get(..8).is_some_and(|p| {
+        p.eq_ignore_ascii_case(r"\\?\UNC\")
+            || p.eq_ignore_ascii_case(r"\\.\UNC\")
+            || p.eq_ignore_ascii_case(r"\??\UNC\")
+    }) {
+        Some(PathBuf::from(format!(r"\\{}", &raw[8..])))
+    } else {
+        raw.strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .or_else(|| raw.strip_prefix(r"\??\"))
+            .map(PathBuf::from)
+    }
 }
 
 fn try_canonicalize_or_normalize_depth(path: &Path, depth: usize) -> Result<PathBuf, PathResolutionError> {
@@ -209,6 +239,118 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
     )
 }
 
+/// Returns `true` if `path` contains an NTFS Alternate Data Stream (ADS) colon (`:`)
+/// after a Windows drive-letter prefix (e.g. `C:\evidence:ads`) or UNC share prefix
+/// (or in any normal path component on Windows).
+pub fn has_ntfs_ads(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let plain = strip_windows_namespace_prefix(&raw);
+    if has_windows_drive_prefix(&plain) {
+        return plain[2..].contains(':');
+    }
+    if let Some(unc_rest) = plain.strip_prefix(r"\\") {
+        return unc_rest.contains(':');
+    }
+    #[cfg(windows)]
+    {
+        plain.contains(':')
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if `path` uses a non-canonical Win32 device namespace or NT object
+/// manager prefix (`\\.\`, `\??\`, `\\?\GLOBALROOT\`, `\\?\Volume{...}`, `\\?\PIPE\`, etc.).
+///
+/// Standard canonical verbatim disk paths (`\\?\C:\...`) and verbatim UNC paths
+/// (`\\?\UNC\server\share\...`, excluding `GLOBALROOT`) are permitted so paths returned
+/// by `std::fs::canonicalize` on Windows remain valid.
+pub fn has_reserved_windows_device_prefix(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let Some(first4) = raw.get(..4) else {
+        return false;
+    };
+    if first4 == r"\\.\" || first4 == r"\??\" {
+        return true;
+    }
+    if first4 == r"\\?\" {
+        let rest = &raw[4..];
+        if let Some(unc_rest) = rest.get(..4)
+            && unc_rest.eq_ignore_ascii_case(r"UNC\")
+        {
+            let target = &rest[4..];
+            return target.get(..11).is_some_and(|p| p.eq_ignore_ascii_case(r"GLOBALROOT\"));
+        }
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\');
+        return !is_drive;
+    }
+    false
+}
+
+/// Returns `true` if any path segment refers to a Windows reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions
+/// or NTFS ADS suffixes).
+pub fn has_reserved_windows_device_name(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    let plain = strip_windows_namespace_prefix(&raw);
+    let check_segments = {
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            has_windows_drive_prefix(&plain) || plain.starts_with(r"\\") || raw != plain
+        }
+    };
+    if !check_segments {
+        return false;
+    }
+    let body = if has_windows_drive_prefix(&plain) {
+        &plain[2..]
+    } else if let Some(unc_rest) = plain.strip_prefix(r"\\") {
+        unc_rest
+    } else {
+        &plain
+    };
+    body.split('\\').any(|seg| {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        let base = seg.split(':').next().unwrap_or(seg);
+        is_windows_reserved_device_name(base)
+    })
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn strip_windows_namespace_prefix(raw: &str) -> String {
+    if raw.get(..8).is_some_and(|p| {
+        p.eq_ignore_ascii_case(r"\\?\UNC\")
+            || p.eq_ignore_ascii_case(r"\\.\UNC\")
+            || p.eq_ignore_ascii_case(r"\??\UNC\")
+    }) {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .or_else(|| raw.strip_prefix(r"\??\"))
+    {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Component-wise prefix check.
 ///
 /// On Windows, `fs::canonicalize` returns verbatim (`\\?\`) paths with on-disk casing,
@@ -230,20 +372,23 @@ fn path_starts_with(candidate: &Path, root: &Path) -> bool {
 #[cfg(windows)]
 fn windows_comparable_components(path: &Path) -> Vec<String> {
     let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
-    let plain = if raw
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case(r"\\.\UNC\"))
-    {
-        format!(r"\\{}", &raw[8..])
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix(r"\\.\")) {
-        rest.to_string()
-    } else {
-        raw
-    };
+    let plain = strip_windows_namespace_prefix(&raw);
     Path::new(&plain)
         .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            Component::Normal(seg) => {
+                let lower = seg.to_string_lossy().to_lowercase();
+                let base = lower.split(':').next().unwrap_or(&lower);
+                let trimmed = base.trim_end_matches([' ', '.']);
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            other => Some(other.as_os_str().to_string_lossy().to_lowercase()),
+        })
         .collect()
 }
 
@@ -350,6 +495,91 @@ mod tests {
             Path::new("//?/UNC/filesrv/share/evidence/out.csv"),
             Path::new(r"\\filesrv\share\evidence")
         ));
+        // NTFS Alternate Data Streams, NT object prefix (\??\), and trailing dots/spaces
+        assert!(is_inside_root(Path::new(r"Z:\evidence:ads"), Path::new(r"Z:\evidence")));
+        assert!(is_inside_root(
+            Path::new(r"Z:\evidence:ads\sub\out.csv"),
+            Path::new(r"Z:\evidence")
+        ));
+        assert!(is_inside_root(
+            Path::new(r"Z:\evidence.\out.csv"),
+            Path::new(r"Z:\evidence")
+        ));
+        assert!(is_inside_root(
+            Path::new(r"Z:\evidence \out.csv"),
+            Path::new(r"Z:\evidence")
+        ));
+        assert!(is_inside_root(
+            Path::new(r"\??\Z:\nonexistent_usb_mount\evidence\out.csv"),
+            synth_root
+        ));
+        assert!(is_inside_root(
+            Path::new(r"/??/Z:/nonexistent_usb_mount/evidence/out.csv"),
+            synth_root
+        ));
+        // Real existing directory accessed via NT object prefix (\??\) must still match its canonical root.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_ev = tmp.path().join("evidence");
+        fs::create_dir_all(&real_ev).unwrap();
+        let canon_ev = fs::canonicalize(&real_ev).unwrap();
+        let plain_ev = canon_ev
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_ev.to_string_lossy())
+            .to_string();
+        assert!(is_inside_root(Path::new(&format!(r"\??\{plain_ev}\out.csv")), &real_ev));
+        assert!(is_inside_root(Path::new(&format!(r"{plain_ev}:ads")), &real_ev));
+    }
+
+    #[test]
+    fn detects_ntfs_ads_and_windows_device_paths_and_names() {
+        // ADS detection
+        assert!(has_ntfs_ads(Path::new(r"C:\evidence:ads")));
+        assert!(has_ntfs_ads(Path::new(r"C:\evidence\file.txt:$DATA")));
+        assert!(has_ntfs_ads(Path::new(r"\\?\C:\evidence:ads")));
+        assert!(has_ntfs_ads(Path::new(r"\??\C:\evidence:stream")));
+        assert!(has_ntfs_ads(Path::new(r"\\server\share\dir\file:ads")));
+        assert!(!has_ntfs_ads(Path::new(r"C:\evidence\report.csv")));
+        assert!(!has_ntfs_ads(Path::new(r"\\?\C:\evidence\report.csv")));
+        assert!(!has_ntfs_ads(Path::new(r"\\?\UNC\server\share\report.csv")));
+
+        // Device namespace prefix detection (canonical \\?\C:\ and \\?\UNC\ stay allowed)
+        assert!(has_reserved_windows_device_prefix(Path::new(r"\\.\PhysicalDrive0")));
+        assert!(has_reserved_windows_device_prefix(Path::new(
+            r"\\.\C:\evidence\out.csv"
+        )));
+        assert!(has_reserved_windows_device_prefix(Path::new(
+            r"\??\C:\evidence\out.csv"
+        )));
+        assert!(has_reserved_windows_device_prefix(Path::new(r"//./C:/evidence")));
+        assert!(has_reserved_windows_device_prefix(Path::new(r"/??/C:/evidence")));
+        assert!(has_reserved_windows_device_prefix(Path::new(
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\foo"
+        )));
+        assert!(has_reserved_windows_device_prefix(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\foo"
+        )));
+        assert!(has_reserved_windows_device_prefix(Path::new(r"\\?\PIPE\my_pipe")));
+        assert!(!has_reserved_windows_device_prefix(Path::new(
+            r"\\?\C:\evidence\out.csv"
+        )));
+        assert!(!has_reserved_windows_device_prefix(Path::new(
+            r"\\?\UNC\filesrv\share\out.csv"
+        )));
+        assert!(!has_reserved_windows_device_prefix(Path::new(r"C:\evidence\out.csv")));
+
+        // Reserved Windows device names (with/without extension or ADS suffix)
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\CON")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\con.txt")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\PRN\out.csv")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\AUX.log")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\NUL")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\COM1")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\com9.dat")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\LPT1")));
+        assert!(has_reserved_windows_device_name(Path::new(r"C:\safe\lpt9.csv:ads")));
+        assert!(!has_reserved_windows_device_name(Path::new(r"C:\safe\COM10.txt")));
+        assert!(!has_reserved_windows_device_name(Path::new(r"C:\safe\console.log")));
     }
 
     #[test]

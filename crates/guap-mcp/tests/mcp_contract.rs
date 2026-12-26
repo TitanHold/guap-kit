@@ -1230,3 +1230,193 @@ fn table_provider_validates_schema_and_accepts_string_or_array_sort() {
         .unwrap();
     assert_eq!(allow_confirmed_bogus["error"]["code"], JsonRpcError::INVALID_PARAMS);
 }
+
+struct DeclaredWritePathsAction;
+
+impl ActionCommand for DeclaredWritePathsAction {
+    fn command_id(&self) -> &'static str {
+        "custom_mutate"
+    }
+
+    fn description(&self) -> &'static str {
+        "Mutating action with custom/schema/trait write target paths"
+    }
+
+    fn risk_level(&self) -> ActionRiskLevel {
+        ActionRiskLevel::Mutating
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "inifile": { "type": "string" },
+                "shortcut": { "type": "string" },
+                "shortcut_path": { "type": "string" },
+                "shortcut_paths": { "type": "array", "items": { "type": "string" } },
+                "paths": { "type": "array", "items": { "type": "string" } },
+                "targets": { "type": "array", "items": { "type": "string" } },
+                "extra_args": { "type": "array", "items": { "type": "string" } },
+                "load_job": { "type": "string" },
+                "save_job": { "type": "string" },
+                "log_path": { "type": "string" },
+                "destination_dir": { "type": "string" },
+                "store_dir": { "type": "string" },
+                "checkpoint_file": { "type": "string" },
+                "timeline_output": { "type": "string" },
+                "root": { "type": "string" },
+                "mount_point": { "type": "string" },
+                "db_path": { "type": "string" },
+                "schema_marked_dest": { "type": "string", "x-guap-write-path": true },
+                "trait_only_dest": { "type": "string" }
+            }
+        })
+    }
+
+    fn execute(&self, _args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        Ok(json!({ "ok": true, "dry_run": dry_run }))
+    }
+
+    fn write_target_paths(&self, args: &Value) -> Vec<std::path::PathBuf> {
+        args.get("trait_only_dest")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect()
+    }
+
+    fn supports_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback(&self, _snapshot: &RollbackSnapshot, dry_run: bool) -> Result<Value, McpToolError> {
+        Ok(json!({ "rolled_back": !dry_run }))
+    }
+
+    fn rollback_target_paths(&self, snapshot: &RollbackSnapshot) -> Vec<std::path::PathBuf> {
+        snapshot
+            .before_state
+            .get("trait_rollback_dest")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect()
+    }
+}
+
+#[test]
+fn protected_roots_block_ads_device_paths_and_extended_write_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let evidence_dir = tmp.path().join("evidence");
+    let safe_dir = tmp.path().join("safe");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    std::fs::create_dir_all(&safe_dir).unwrap();
+
+    let mut reg = McpServerRegistry::new(PolicyMode::AllowMutating).with_protected_roots(vec![evidence_dir.clone()]);
+    reg.register_action(Arc::new(DeclaredWritePathsAction));
+
+    let ev_file = evidence_dir.join("target.bin").to_string_lossy().into_owned();
+    let safe_file = safe_dir.join("ok.bin").to_string_lossy().into_owned();
+
+    // Every newly covered write parameter pointing into protected evidence_dir must be denied (-32003)
+    let cases = vec![
+        json!({ "inifile": ev_file, "confirm_destructive": true }),
+        json!({ "shortcut": ev_file, "confirm_destructive": true }),
+        json!({ "shortcut_path": ev_file, "confirm_destructive": true }),
+        json!({ "shortcut_paths": [ev_file], "confirm_destructive": true }),
+        json!({ "paths": [ev_file], "confirm_destructive": true }),
+        json!({ "targets": [ev_file], "confirm_destructive": true }),
+        json!({ "extra_args": [format!("/LOG:{ev_file}")], "confirm_destructive": true }),
+        json!({ "load_job": ev_file, "confirm_destructive": true }),
+        json!({ "save_job": ev_file, "confirm_destructive": true }),
+        json!({ "log_path": ev_file, "confirm_destructive": true }),
+        json!({ "destination_dir": ev_file, "confirm_destructive": true }),
+        json!({ "store_dir": ev_file, "confirm_destructive": true }),
+        json!({ "checkpoint_file": ev_file, "confirm_destructive": true }),
+        json!({ "timeline_output": ev_file, "confirm_destructive": true }),
+        json!({ "root": ev_file, "confirm_destructive": true }),
+        json!({ "mount_point": ev_file, "confirm_destructive": true }),
+        json!({ "db_path": ev_file, "confirm_destructive": true }),
+        json!({ "schema_marked_dest": ev_file, "confirm_destructive": true }),
+        json!({ "trait_only_dest": ev_file, "confirm_destructive": true }),
+        // NTFS ADS, Win32/NT device namespace prefixes, and reserved device names must be denied
+        json!({ "destination_dir": r"C:\safe\file.txt:ads", "confirm_destructive": true }),
+        json!({ "destination_dir": r"C:\evidence:ads", "confirm_destructive": true }),
+        json!({ "destination_dir": r"\\.\PhysicalDrive0", "confirm_destructive": true }),
+        json!({ "destination_dir": r"\??\C:\safe\out.txt", "confirm_destructive": true }),
+        json!({ "destination_dir": r"\\?\GLOBALROOT\Device\HarddiskVolume1\x", "confirm_destructive": true }),
+        json!({ "destination_dir": r"C:\safe\COM1.txt", "confirm_destructive": true }),
+        json!({ "destination_dir": r"C:\safe\NUL", "confirm_destructive": true }),
+    ];
+
+    for (idx, args) in cases.into_iter().enumerate() {
+        let resp = reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 900 + idx as i64,
+                "method": "tools/call",
+                "params": { "name": "custom_mutate", "arguments": args }
+            }))
+            .unwrap();
+        assert_eq!(
+            resp["error"]["code"],
+            JsonRpcError::POLICY_DENIED,
+            "expected -32003 for protected-root case {idx}"
+        );
+    }
+
+    // Benign extra_args flags and safe write path succeed
+    let ok_resp = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 950,
+            "method": "tools/call",
+            "params": {
+                "name": "custom_mutate",
+                "arguments": {
+                    "destination_dir": safe_file,
+                    "extra_args": ["/MIR", "/COPYALL"],
+                    "confirm_destructive": true
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(ok_resp["result"]["isError"], false);
+
+    // Rollback targeting protected path via ActionCommand::rollback_target_paths must be denied
+    let snap = RollbackSnapshot::new(
+        "custom_mutate",
+        "safe_target",
+        json!({ "trait_rollback_dest": ev_file }),
+        "restore",
+        true,
+    );
+    reg.register_issued_snapshot(snap.clone());
+    let rb_denied = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 951,
+            "method": "guap/rollback",
+            "params": { "snapshot": snap, "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(rb_denied["error"]["code"], JsonRpcError::POLICY_DENIED);
+
+    // Rollback targeting protected path via expanded ROLLBACK_PATH_KEYS must be denied
+    let snap2 = RollbackSnapshot::new(
+        "custom_mutate",
+        "safe_target",
+        json!({ "shortcut_path": ev_file }),
+        "restore",
+        true,
+    );
+    let rb_denied2 = reg
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 952,
+            "method": "guap/rollback",
+            "params": { "snapshot": snap2, "dry_run": true }
+        }))
+        .unwrap();
+    assert_eq!(rb_denied2["error"]["code"], JsonRpcError::POLICY_DENIED);
+}

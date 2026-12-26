@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,10 +106,12 @@ impl CustodyManifest {
         }
         let sha256_match = self.parent_manifest_sha256.as_deref() == Some(parent.merkle_root_sha256.as_str());
         let sha512_match = self.parent_manifest_sha512.as_deref() == Some(parent.merkle_root_sha512.as_str());
+        let parent_is_v2 = parent.custody_version.is_some_and(|v| v >= 2);
         let env_match = match (&self.parent_manifest_envelope_sha256, &parent.manifest_envelope_sha256) {
             (Some(expected), Some(actual)) => expected == actual,
             (Some(_), None) => false,
-            (None, _) => true,
+            (None, Some(_)) => false,
+            (None, None) => !parent_is_v2,
         };
         sha256_match && sha512_match && env_match
     }
@@ -144,20 +146,96 @@ pub fn sha512_hex(data: &[u8]) -> String {
     encode_hex_lower(&Sha512::digest(data))
 }
 
-/// Stream-hash a regular file (rejecting symlinks and special files) in 64 KiB chunks into
-/// simultaneous SHA-256 and SHA-512 digests so multi-gigabyte artifacts (such as GGUF models)
-/// never cause OOM spikes.
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        )
+    )))]
+    {
+        0x20000
+    }
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Stream-hash a regular file (rejecting symlinks, Windows reparse points, and special files)
+/// in 64 KiB chunks into simultaneous SHA-256 and SHA-512 digests so multi-gigabyte artifacts
+/// (such as GGUF models) never cause OOM spikes.
 pub fn hash_file_streaming(path: &Path) -> Result<(u64, String, String), ExportError> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
         return Err(ExportError::CustodyVerification(format!(
             "refusing to hash symlinked or non-regular file '{}'",
             path.display()
         )));
     }
-    let mut file = File::open(path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(unix_o_nofollow_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open_opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = open_opts.open(path)?;
     let opened_meta = file.metadata()?;
-    if !opened_meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.file_type().is_file() {
         return Err(ExportError::CustodyVerification(format!(
             "refusing to hash non-regular file '{}'",
             path.display()
@@ -388,6 +466,10 @@ pub fn try_build_custody_manifest(
     Ok(manifest)
 }
 
+/// Builds a v2 [`CustodyManifest`] with fail-closed `total_bytes` overflow saturation
+/// (`u64::MAX`, which [`verify_custody_manifest`] rejects).
+///
+/// Prefer [`try_build_custody_manifest`] in new code so overflow is propagated explicitly.
 pub fn build_custody_manifest(
     tool_id: impl Into<String>,
     tool_version: impl Into<String>,
@@ -559,8 +641,8 @@ pub fn verify_custody_manifest_with_mode(
 
 fn ensure_not_symlink_if_present(path: &Path, label: &str) -> Result<(), ExportError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ExportError::CustodyVerification(format!(
-            "refusing to write {label} through symbolic link '{}'",
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => Err(ExportError::CustodyVerification(format!(
+            "refusing to write {label} through symbolic link or reparse point '{}'",
             path.display()
         ))),
         Ok(_) => Ok(()),
@@ -569,37 +651,44 @@ fn ensure_not_symlink_if_present(path: &Path, label: &str) -> Result<(), ExportE
     }
 }
 
-pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> Result<(), ExportError> {
+fn ensure_ancestors_not_symlinks(dir: &Path, label: &str) -> Result<(), ExportError> {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        ensure_not_symlink_if_present(ancestor, label)?;
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` while refusing symlinks, Windows reparse points,
+/// and non-regular destination files. Uses a `create_new` sibling temporary file (`0o600` on
+/// Unix) followed by `sync_all()` and atomic rename.
+pub(crate) fn write_bytes_atomic_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Result<(), ExportError> {
+    let dir_label = format!("{label} directory");
     let parent_dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
-            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            ensure_ancestors_not_symlinks(parent, &dir_label)?;
             fs::create_dir_all(parent)?;
-            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            ensure_ancestors_not_symlinks(parent, &dir_label)?;
             parent
         }
         _ => Path::new("."),
     };
-    ensure_not_symlink_if_present(path, "custody manifest")?;
+    ensure_not_symlink_if_present(path, label)?;
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_file()
     {
         return Err(ExportError::CustodyVerification(format!(
-            "refusing to overwrite non-regular custody manifest '{}'",
+            "refusing to overwrite non-regular {label} '{}'",
             path.display()
         )));
     }
 
-    let json = if manifest.custody_version.is_some_and(|v| v >= 2) {
-        let mut sealed = manifest.clone();
-        sealed.seal_envelope();
-        serde_json::to_vec_pretty(&sealed)?
-    } else {
-        serde_json::to_vec_pretty(manifest)?
-    };
-
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        ExportError::CustodyVerification(format!("invalid custody manifest path '{}'", path.display()))
-    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ExportError::CustodyVerification(format!("invalid {label} path '{}'", path.display())))?;
 
     for _ in 0..64 {
         let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -613,15 +702,19 @@ pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> R
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(unix_o_nofollow_flag());
         }
         match opts.open(&tmp_path) {
             Ok(mut file) => {
-                let write_res = file.write_all(&json).and_then(|()| file.sync_all());
+                let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(err) = write_res {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err.into());
+                }
+                if let Err(err) = ensure_not_symlink_if_present(path, label) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
                 }
                 if let Err(err) = fs::rename(&tmp_path, path) {
                     let _ = fs::remove_file(&tmp_path);
@@ -635,10 +728,21 @@ pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> R
     }
 
     Err(io::Error::other(format!(
-        "failed to create unique temporary file for custody manifest in '{}'",
+        "failed to create unique temporary file for {label} in '{}'",
         parent_dir.display()
     ))
     .into())
+}
+
+pub fn write_custody_manifest_json(manifest: &CustodyManifest, path: &Path) -> Result<(), ExportError> {
+    let json = if manifest.custody_version.is_some_and(|v| v >= 2) {
+        let mut sealed = manifest.clone();
+        sealed.seal_envelope();
+        serde_json::to_vec_pretty(&sealed)?
+    } else {
+        serde_json::to_vec_pretty(manifest)?
+    };
+    write_bytes_atomic_no_symlink(path, &json, "custody manifest")
 }
 
 #[cfg(test)]
@@ -738,6 +842,22 @@ mod tests {
         tampered_parent.generated_at += chrono::Duration::seconds(60);
         tampered_parent.seal_envelope();
         assert!(!child.verify_parent_link(&tampered_parent));
+
+        // Stripping parent_manifest_envelope_sha256 from child MUST fail against a sealed v2 parent
+        let mut stripped_child_env = child.clone();
+        stripped_child_env.parent_manifest_envelope_sha256 = None;
+        assert!(!stripped_child_env.verify_parent_link(&parent));
+
+        // Stripping manifest_envelope_sha256 from v2 parent MUST also fail
+        let mut stripped_parent_env = parent.clone();
+        stripped_parent_env.manifest_envelope_sha256 = None;
+        assert!(!stripped_child_env.verify_parent_link(&stripped_parent_env));
+
+        // Genuine legacy v1 parent (custody_version None, no envelope seal) still links cleanly
+        let mut legacy_parent = parent.clone();
+        legacy_parent.custody_version = None;
+        legacy_parent.manifest_envelope_sha256 = None;
+        assert!(stripped_child_env.verify_parent_link(&legacy_parent));
 
         // Tampering with generated_at invalidates strict v2 envelope verification
         let mut tampered_ts = child.clone();

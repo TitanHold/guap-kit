@@ -7,7 +7,6 @@ pub mod json;
 pub mod markdown;
 
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use guap_table::TableData;
@@ -150,12 +149,7 @@ pub fn write_table_export(
     opts: &ExportOptions,
 ) -> Result<CustodyManifest, ExportError> {
     let bytes = export_table(data, format, opts)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, &bytes)?;
+    custody::write_bytes_atomic_no_symlink(path, &bytes, "table export")?;
 
     let sha256 = encode_hex_lower(&Sha256::digest(&bytes));
     let sha512 = encode_hex_lower(&Sha512::digest(&bytes));
@@ -186,7 +180,7 @@ mod tests {
     fn reexported_is_inside_root_works() {
         let tmp = tempfile::tempdir().unwrap();
         let evidence_root = tmp.path().join("evidence");
-        fs::create_dir_all(&evidence_root).unwrap();
+        std::fs::create_dir_all(&evidence_root).unwrap();
         assert!(is_inside_root(
             &evidence_root.join("nested").join("report.csv"),
             &evidence_root
@@ -195,5 +189,62 @@ mod tests {
             &tmp.path().join("custody").join("report.csv"),
             &evidence_root
         ));
+    }
+
+    #[test]
+    fn write_table_export_writes_artifact_and_verified_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = guap_table::TableSchema::new(
+            "t",
+            "Test",
+            vec![guap_table::ColumnDef::new("id", "ID", guap_table::ColumnType::Uint)],
+        );
+        let data = guap_table::TableData {
+            schema,
+            rows: vec![],
+            total_rows: 0,
+        };
+        let opts = ExportOptions::default();
+
+        let real_export = tmp.path().join("nested").join("real.csv");
+        let manifest = write_table_export(&data, &real_export, ExportFormat::Csv, &opts).unwrap();
+        verify_custody_manifest_strict(&manifest).unwrap();
+        assert!(real_export.is_file());
+        assert!(custody_sidecar_path(&real_export).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_table_export_rejects_symlinks_and_sets_0600() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("victim.csv");
+        std::fs::write(&target, b"original").unwrap();
+        let link = tmp.path().join("export_link.csv");
+        symlink(&target, &link).unwrap();
+
+        let schema = guap_table::TableSchema::new(
+            "t",
+            "Test",
+            vec![guap_table::ColumnDef::new("id", "ID", guap_table::ColumnType::Uint)],
+        );
+        let data = guap_table::TableData {
+            schema,
+            rows: vec![],
+            total_rows: 0,
+        };
+        let opts = ExportOptions::default();
+
+        assert!(matches!(
+            write_table_export(&data, &link, ExportFormat::Csv, &opts),
+            Err(ExportError::CustodyVerification(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        let real_export = tmp.path().join("real.csv");
+        write_table_export(&data, &real_export, ExportFormat::Csv, &opts).unwrap();
+        let mode = std::fs::metadata(&real_export).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
