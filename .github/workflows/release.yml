@@ -36,6 +36,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux Dependencies
         if: runner.os == 'Linux'
@@ -72,6 +74,14 @@ jobs:
         run: |
           cargo test --workspace --locked
           cargo build --workspace --release --locked
+
+      - name: Install cargo-deny
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
+
+      - name: Audit advisories, bans, licenses, and sources
+        if: runner.os == 'Linux'
+        run: cargo deny --locked check advisories bans licenses sources
 
       - name: Determine Tag Name
         id: get_tag
@@ -130,6 +140,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

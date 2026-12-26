@@ -158,6 +158,39 @@ impl PolicyGate {
             return Ok(());
         }
         for path in target_paths {
+            if guap_table::has_ntfs_ads(path) {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "Safety Refusal: Write path '{}' contains an NTFS Alternate Data Stream specifier.",
+                    path.display()
+                ))
+                .with_data(json!({
+                    "target_path": path.display().to_string(),
+                    "policy_mode": format!("{:?}", self.mode),
+                    "forensic_lock": self.forensic_lock,
+                })));
+            }
+            if guap_table::has_reserved_windows_device_prefix(path) {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "Safety Refusal: Write path '{}' uses a reserved Win32/NT device namespace prefix.",
+                    path.display()
+                ))
+                .with_data(json!({
+                    "target_path": path.display().to_string(),
+                    "policy_mode": format!("{:?}", self.mode),
+                    "forensic_lock": self.forensic_lock,
+                })));
+            }
+            if guap_table::has_reserved_windows_device_name(path) {
+                return Err(JsonRpcError::policy_denied(format!(
+                    "Safety Refusal: Write path '{}' targets a reserved Windows device name.",
+                    path.display()
+                ))
+                .with_data(json!({
+                    "target_path": path.display().to_string(),
+                    "policy_mode": format!("{:?}", self.mode),
+                    "forensic_lock": self.forensic_lock,
+                })));
+            }
             for prot in &self.protected_roots {
                 match guap_table::try_is_inside_root(path, prot) {
                     Ok(false) => {}
@@ -329,6 +362,20 @@ pub trait ActionCommand: Send + Sync {
             "action '{}' does not implement automated rollback",
             self.command_id()
         )))
+    }
+
+    /// Declares write-target paths from `args` beyond the built-in parameter scanner.
+    ///
+    /// Existing implementors inherit an empty default for backwards compatibility.
+    fn write_target_paths(&self, _args: &Value) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Declares write-target paths from `snapshot` beyond the built-in state scanner.
+    ///
+    /// Existing implementors inherit an empty default for backwards compatibility.
+    fn rollback_target_paths(&self, _snapshot: &RollbackSnapshot) -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 
@@ -571,8 +618,11 @@ impl McpServerRegistry {
                     "SAFETY REFUSAL: tool '{name}' is mutating and blocked under ReadOnlyOnly/forensic_lock policy"
                 )));
             }
+            let mut augmented_schema = action.input_schema();
             if !self.gate.protected_roots().is_empty() {
-                let write_paths = extract_write_target_paths(&normalized_args, is_mutating);
+                let mut write_paths = extract_write_target_paths(&normalized_args, is_mutating);
+                extract_schema_declared_write_paths(&augmented_schema, &normalized_args, &mut write_paths);
+                write_paths.extend(action.write_target_paths(&normalized_args));
                 self.gate.validate_write_paths(&write_paths)?;
             }
             if is_mutating
@@ -587,7 +637,6 @@ impl McpServerRegistry {
             if is_mutating {
                 self.enforce_mutating_gate(name, &normalized_args, dry_run)?;
             }
-            let mut augmented_schema = action.input_schema();
             ensure_action_schema_properties(&mut augmented_schema, action.risk_level());
             validate_against_schema(&augmented_schema, &normalized_args).map_err(JsonRpcError::from)?;
             let mut exec_args = normalized_args;
@@ -660,6 +709,13 @@ impl McpServerRegistry {
                 "action '{}' does not implement automated rollback",
                 action.command_id()
             ))));
+        }
+
+        if !self.gate.protected_roots().is_empty() {
+            let declared_paths = action.rollback_target_paths(&snapshot);
+            if !declared_paths.is_empty() {
+                self.gate.validate_write_paths(&declared_paths)?;
+            }
         }
 
         if !dry_run {
@@ -944,6 +1000,84 @@ fn extract_write_target_paths(args: &Value, include_generic_path: bool) -> Vec<P
     paths
 }
 
+fn extract_schema_declared_write_paths(schema: &Value, args: &Value, out: &mut Vec<PathBuf>) {
+    let (Some(schema_obj), Some(args_obj)) = (schema.as_object(), args.as_object()) else {
+        return;
+    };
+    let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    for (key, prop_schema) in props {
+        let Some(arg_val) = args_obj.get(key) else {
+            continue;
+        };
+        let is_declared_write = prop_schema.get("x-guap-write-path").and_then(Value::as_bool) == Some(true)
+            || prop_schema.get("x-write-path").and_then(Value::as_bool) == Some(true);
+        if is_declared_write {
+            collect_path_values(Some(arg_val), out);
+        }
+        if arg_val.is_object() {
+            extract_schema_declared_write_paths(prop_schema, arg_val, out);
+        } else if let Some(items_schema) = prop_schema.get("items")
+            && let Some(arr) = arg_val.as_array()
+        {
+            for item in arr {
+                if item.is_object() {
+                    extract_schema_declared_write_paths(items_schema, item, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_extra_args_paths(value: &Value, out: &mut Vec<PathBuf>) {
+    const SWITCH_PREFIXES: &[&str] = &[
+        "/LOG:",
+        "/LOG+:",
+        "/UNILOG:",
+        "/UNILOG+:",
+        "/SAVE:",
+        "/JOB:",
+        "/SD:",
+        "/DD:",
+        "-LOG:",
+        "-LOG+:",
+        "-UNILOG:",
+        "-UNILOG+:",
+        "-SAVE:",
+        "-JOB:",
+        "-SD:",
+        "-DD:",
+    ];
+    let inspect_str = |raw: &str, out: &mut Vec<PathBuf>| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        for prefix in SWITCH_PREFIXES {
+            if upper.starts_with(prefix) {
+                let path_part = trimmed[prefix.len()..].trim().trim_matches('"');
+                if !path_part.is_empty() {
+                    out.push(PathBuf::from(path_part));
+                }
+                return;
+            }
+        }
+    };
+    match value {
+        Value::String(s) => inspect_str(s, out),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    inspect_str(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_write_target_paths_recursive(value: &Value, include_generic_path: bool, out: &mut Vec<PathBuf>) {
     const WRITE_KEYS: &[&str] = &[
         "output",
@@ -957,17 +1091,36 @@ fn collect_write_target_paths_recursive(value: &Value, include_generic_path: boo
         "custody_dir",
         "dest",
         "destination",
+        "destination_dir",
         "target_path",
+        "targets",
         "file_path",
+        "paths",
         "report_path",
         "out",
         "out_dir",
+        "inifile",
+        "shortcut",
+        "shortcut_path",
+        "shortcut_paths",
+        "lnk_path",
+        "load_job",
+        "save_job",
+        "log_path",
+        "root",
+        "mount_point",
+        "db_path",
+        "store_dir",
+        "checkpoint_file",
+        "timeline_output",
     ];
     match value {
         Value::Object(map) => {
             for (k, v) in map {
                 if WRITE_KEYS.contains(&k.as_str()) || (include_generic_path && k == "path") {
                     collect_path_values(Some(v), out);
+                } else if k == "extra_args" {
+                    collect_extra_args_paths(v, out);
                 }
                 if v.is_object() || v.is_array() {
                     collect_write_target_paths_recursive(v, include_generic_path, out);
@@ -1014,19 +1167,37 @@ fn collect_rollback_state_paths(value: &Value, out: &mut Vec<PathBuf>) {
         "custody_dir",
         "dest",
         "destination",
+        "destination_dir",
         "target_path",
+        "targets",
         "report_path",
         "out",
         "out_dir",
         "path",
+        "paths",
         "file_path",
+        "inifile",
+        "shortcut",
+        "shortcut_path",
+        "shortcut_paths",
         "lnk_path",
+        "load_job",
+        "save_job",
+        "log_path",
+        "root",
+        "mount_point",
+        "db_path",
+        "store_dir",
+        "checkpoint_file",
+        "timeline_output",
     ];
     match value {
         Value::Object(map) => {
             for (k, v) in map {
                 if ROLLBACK_PATH_KEYS.contains(&k.as_str()) {
                     collect_path_values(Some(v), out);
+                } else if k == "extra_args" {
+                    collect_extra_args_paths(v, out);
                 }
                 collect_rollback_state_paths(v, out);
             }
