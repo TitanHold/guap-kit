@@ -148,6 +148,8 @@ pub fn sha512_hex(data: &[u8]) -> String {
 
 #[cfg(windows)]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 #[cfg(unix)]
 fn unix_o_nofollow_flag() -> i32 {
@@ -197,17 +199,15 @@ fn unix_o_nofollow_flag() -> i32 {
 }
 
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Stream-hash a regular file (rejecting symlinks, Windows reparse points, and special files)
@@ -227,6 +227,11 @@ pub fn hash_file_streaming(path: &Path) -> Result<(u64, String, String), ExportE
     {
         use std::os::unix::fs::OpenOptionsExt;
         open_opts.custom_flags(unix_o_nofollow_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open_opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = open_opts.open(path)?;
     let opened_meta = file.metadata()?;
