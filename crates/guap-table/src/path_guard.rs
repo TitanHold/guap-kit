@@ -74,7 +74,37 @@ pub fn canonicalize_or_normalize(path: &Path) -> PathBuf {
 /// [`PathResolutionError`] instead of silently falling back to lexical normalization
 /// when a symlink chain exceeds [`MAX_SYMLINK_DEPTH`] or cannot be read.
 pub fn try_canonicalize_or_normalize(path: &Path) -> Result<PathBuf, PathResolutionError> {
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = strip_windows_prefix_for_resolution(path) {
+            // Preserve verbatim `\\?\` for >260-char existing paths when canonicalize succeeds directly.
+            let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+            if raw.starts_with(r"\\?\")
+                && let Ok(canon) = fs::canonicalize(path)
+            {
+                return Ok(canon);
+            }
+            return try_canonicalize_or_normalize_depth(&stripped, 0);
+        }
+    }
     try_canonicalize_or_normalize_depth(path, 0)
+}
+
+#[cfg(windows)]
+fn strip_windows_prefix_for_resolution(path: &Path) -> Option<PathBuf> {
+    let raw = path.as_os_str().to_string_lossy().replace('/', "\\");
+    if raw.get(..8).is_some_and(|p| {
+        p.eq_ignore_ascii_case(r"\\?\UNC\")
+            || p.eq_ignore_ascii_case(r"\\.\UNC\")
+            || p.eq_ignore_ascii_case(r"\??\UNC\")
+    }) {
+        Some(PathBuf::from(format!(r"\\{}", &raw[8..])))
+    } else {
+        raw.strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .or_else(|| raw.strip_prefix(r"\??\"))
+            .map(PathBuf::from)
+    }
 }
 
 fn try_canonicalize_or_normalize_depth(path: &Path, depth: usize) -> Result<PathBuf, PathResolutionError> {
@@ -483,6 +513,22 @@ mod tests {
             Path::new(r"\??\Z:\nonexistent_usb_mount\evidence\out.csv"),
             synth_root
         ));
+        assert!(is_inside_root(
+            Path::new(r"/??/Z:/nonexistent_usb_mount/evidence/out.csv"),
+            synth_root
+        ));
+        // Real existing directory accessed via NT object prefix (\??\) must still match its canonical root.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_ev = tmp.path().join("evidence");
+        fs::create_dir_all(&real_ev).unwrap();
+        let canon_ev = fs::canonicalize(&real_ev).unwrap();
+        let plain_ev = canon_ev
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_ev.to_string_lossy())
+            .to_string();
+        assert!(is_inside_root(Path::new(&format!(r"\??\{plain_ev}\out.csv")), &real_ev));
+        assert!(is_inside_root(Path::new(&format!(r"{plain_ev}:ads")), &real_ev));
     }
 
     #[test]
