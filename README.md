@@ -104,12 +104,13 @@ guap-volume = { path = "../guap-kit/crates/guap-volume" }
 ## Building, Testing & Verification
 
 ```powershell
-cargo fmt --all -- --check
+cargo fmt --check
 cargo check --workspace --offline
 cargo check -p guap-gui-win32 --no-default-features --offline
 cargo test --workspace --exclude guap-gui-win32 --offline
 cargo test -p guap-gui-win32 --no-default-features --lib --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo deny --locked check advisories bans licenses sources
 ```
 
 ---
@@ -118,8 +119,7 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 
 See the flagship [GUAP Roadmap](https://github.com/TitanHold/guap/blob/main/ROADMAP.md) for the full ecosystem schedule:
 
-- **Implemented (`guap-table`, `guap-export`, `guap-mcp`, `guap-volume`):** `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging, `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) forensic lock under `--profile usb-forensics`, Windows host evidence-root volume verification via `guap-volume` (Linux callers use `/proc/mounts` because `guap-volume` returns `ProbeError::Unsupported` on Linux; a best-effort macOS `statfs` helper is present in source but unsupported/untested in CI), and pre-boot-to-USB dual SHA-256 + SHA-512 Merkle `CustodyManifest` chaining.
-- **Planned (`guap-gui-win32`, `guap-gui-iced`):** Profile-compatibility and `RO PASS` mount indicators inside desktop workbench views.
+- **Implemented (`guap-table`, `guap-export`, `guap-mcp`, `guap-volume`, `guap-gui-win32`, `guap-gui-iced`):** `TargetMode` (`live-host` | `offline-artifact` | `dual`) metadata tagging, `PolicyMode::ReadOnlyOnly` (`-32003` SAFETY REFUSAL) forensic lock under `--profile usb-forensics`, Windows host evidence-root volume verification via `guap-volume` (Linux callers use `/proc/mounts` because `guap-volume` returns `ProbeError::Unsupported` on Linux; a best-effort macOS `statfs` helper is present in source but unsupported/untested in CI), dual SHA-256 + SHA-512 Merkle `CustodyManifest` chaining, and `Profile` / `Mount` (`RO PASS` / `RW ALERT` / `UNVERIFIED`) cockpit indicators plus `evidence_root` export write guards across both `Win32CockpitWindow` and `IcedCockpitApp`.
 
 ---
 
