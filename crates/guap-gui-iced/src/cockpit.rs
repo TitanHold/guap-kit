@@ -1,4 +1,4 @@
-//! Cross-platform `iced 0.14` (`wgpu` + `tiny-skia`) 5-zone cockpit host.
+//! Cross-platform `iced 0.14` (`tiny-skia` software rendering) 5-zone cockpit host.
 //!
 //! Renders the identical 5-zone safety-interlocked shell geometry across
 //! `FlagshipAppliance` (`guap-iced`) and `StandaloneSuite` (`*2rust-iced`)
@@ -1388,7 +1388,7 @@ fn surface_style(palette: CockpitPalette) -> impl Fn(&Theme) -> container::Style
     }
 }
 
-/// Launches an `iced 0.14` (`wgpu` + `tiny-skia` fallback) 5-zone cockpit window for any `SuiteWorkbenchHost`.
+/// Launches an `iced 0.14` (`tiny-skia` software rendering) 5-zone cockpit window for any `SuiteWorkbenchHost`.
 pub fn run_iced_cockpit<H: SuiteWorkbenchHost + 'static>(
     host: H,
     mode: GuapShellMode,

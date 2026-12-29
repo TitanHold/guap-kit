@@ -357,10 +357,27 @@ impl RollbackStore {
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn ensure_dir_not_symlink(dir: &Path) -> Result<(), McpToolError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
                 return Err(McpToolError::PolicyDenied(format!(
                     "refusing to use symlinked or non-directory rollback store path '{}'",
                     dir.display()
@@ -378,9 +395,11 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), McpToolError> {
 
 fn ensure_snapshot_not_symlink_if_present(path: &Path, label: &str) -> Result<(), McpToolError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => Err(McpToolError::PolicyDenied(
-            format!("refusing to access symlinked or non-regular rollback snapshot '{label}'"),
-        )),
+        Ok(meta) if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() => {
+            Err(McpToolError::PolicyDenied(format!(
+                "refusing to access symlinked or non-regular rollback snapshot '{label}'"
+            )))
+        }
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(McpToolError::ExecutionFailed(format!(
@@ -399,7 +418,7 @@ fn read_snapshot_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
         return Err(McpToolError::PolicyDenied(format!(
             "refusing to read symlinked or non-regular rollback snapshot '{label}'"
         )));
@@ -409,7 +428,14 @@ fn read_snapshot_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<
             "rollback snapshot '{label}' exceeds maximum size of {MAX_ROLLBACK_FILE_BYTES} bytes"
         )));
     }
-    let file = match fs::File::open(path) {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open_opts.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match open_opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -421,7 +447,7 @@ fn read_snapshot_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<
     let opened_meta = file.metadata().map_err(|err| {
         McpToolError::ExecutionFailed(format!("failed inspecting opened rollback snapshot '{label}': {err}"))
     })?;
-    if !opened_meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.file_type().is_file() {
         return Err(McpToolError::PolicyDenied(format!(
             "refusing to read non-regular rollback snapshot '{label}'"
         )));
@@ -498,6 +524,11 @@ fn write_file_atomic(dir: &Path, dst: &Path, snapshot_id: &str, bytes: &[u8]) ->
         return Err(McpToolError::ExecutionFailed(format!(
             "failed writing temporary rollback snapshot: {err}"
         )));
+    }
+
+    if let Err(err) = ensure_snapshot_not_symlink_if_present(dst, snapshot_id) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     if let Err(err) = fs::rename(&tmp_path, dst) {

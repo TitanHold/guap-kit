@@ -48,7 +48,7 @@ guap-kit/
     ├── guap-gui-win32/         # Reusable native Win32 virtual SysListView32 host (`LVS_OWNERDATA`, DWM/UxTheme dark mode, hex pane)
     ├── guap-gui-iced/          # `#![forbid(unsafe_code)]` Reusable Iced 0.14 paginated IcedDataGrid & JSON/hex inspector
     ├── guap-mcp/               # `#![forbid(unsafe_code)]` MCP JSON-RPC 2.0 (2024-11-05) stdio registry with PolicyMode gates
-    └── guap-volume/            # Read-only volume probes for forensic evidence roots (Linux `/proc/mounts`, Windows volume + disk write protection)
+    └── guap-volume/            # Read-only volume probes for Windows forensic evidence roots (Linux returns ProbeError::Unsupported; callers use `/proc/mounts`)
 ```
 
 ---
@@ -67,7 +67,7 @@ guap-kit/
 
 ### 3. `guap-gui-win32` & `guap-gui-iced`
 - **`guap-gui-win32`**: Native Windows virtual list view (`LVS_OWNERDATA` + `LVN_GETDISPINFO`) capable of smooth 25,000+ row rendering over RDP and VMs without GPU acceleration, paired with a headless-testable `Win32GridState` (`default-features = false`) and 5-zone cockpit wiring (`GuapShellAction::ApproveCard`, `GuapShellAction::UndoExecutedCard`).
-- **`guap-gui-iced`**: Pure-Rust cross-platform `iced 0.14` (`wgpu` + `tiny-skia` CPU fallback) paginated `IcedDataGrid` supporting filter bars, sorting, detail JSON panes, hex dump viewers, and unified cockpit `Approve` / `Undo` callbacks.
+- **`guap-gui-iced`**: Pure-Rust cross-platform `iced 0.14` (`tiny-skia` software rendering, no `wgpu`) paginated `IcedDataGrid` supporting filter bars, sorting, detail JSON panes, hex dump viewers, and unified cockpit `Approve` / `Undo` callbacks.
 
 ### 4. `guap-mcp` (`#![forbid(unsafe_code)]`)
 - **MCP Protocol `2024-11-05` + `guap/rollback`**: Full JSON-RPC 2.0 `stdio` loop (`initialize` advertising `capabilities.experimental.guapRollback = true`, `ping`, `notifications/initialized`, `tools/list`, `tools/call`, and `guap/rollback`) with strict `-32700` parse, `-32601` unknown-method, `-32602` invalid-params, and `-32003` policy errors.
