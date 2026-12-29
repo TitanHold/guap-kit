@@ -61,7 +61,7 @@ impl Drop for OwnedMenu {
     }
 }
 
-fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<OwnedMenu> {
+fn build_main_menu(actions: &[Arc<dyn ActionCommand>], include_regex_item: bool) -> w::SysResult<OwnedMenu> {
     let menu = OwnedMenu::new(w::HMENU::CreateMenu()?);
 
     let file_m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
@@ -102,7 +102,7 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<OwnedMenu
     ])?;
 
     let view_m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
-    view_m.as_hmenu().append_item(&[
+    let mut view_items = vec![
         w::MenuItem::Entry {
             cmd_id: IDM_VIEW_REFRESH,
             text: "&Refresh",
@@ -111,11 +111,14 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>]) -> w::SysResult<OwnedMenu
             cmd_id: IDM_VIEW_HEX,
             text: "Toggle &Hex Pane",
         },
-        w::MenuItem::Entry {
+    ];
+    if include_regex_item {
+        view_items.push(w::MenuItem::Entry {
             cmd_id: IDM_VIEW_REGEX,
             text: "Toggle Rege&x Filter",
-        },
-    ])?;
+        });
+    }
+    view_m.as_hmenu().append_item(&view_items)?;
 
     let actions_m = if !actions.is_empty() {
         let m = OwnedMenu::new(w::HMENU::CreatePopupMenu()?);
@@ -253,7 +256,7 @@ pub fn run_win32_suite(
 ) -> anyhow::Result<()> {
     let dark_mode = config.dark_mode;
     let app_title = config.app_title.clone();
-    let hmenu = build_main_menu(&actions).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
+    let hmenu = build_main_menu(&actions, true).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
     let palette = DarkPalette::new().map_err(|e| anyhow::anyhow!("Palette init failed: {e}"))?;
     let state = Rc::new(RefCell::new(Win32GridState::new(config, providers, actions)));
 
@@ -1015,7 +1018,7 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
 ) -> anyhow::Result<()> {
     let cockpit = Rc::new(RefCell::new(Win32CockpitWindow::new(host, mode)));
     let dark_mode = cockpit.borrow().state().shell.dark_mode;
-    let hmenu = build_main_menu(&[]).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
+    let hmenu = build_main_menu(&[], false).map_err(|e| anyhow::anyhow!("Menu build failed: {e}"))?;
     let palette = DarkPalette::new().map_err(|e| anyhow::anyhow!("Palette init failed: {e}"))?;
 
     let wnd = gui::WindowMain::new(gui::WindowMainOpts {
@@ -1461,6 +1464,29 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
                     }
                 }
             }
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let list_c = list.clone();
+        let inspector_c = inspector.clone();
+        let status_c = status.clone();
+        wnd.on().wm_command(IDM_VIEW_REFRESH, co::CMD::Menu, move || {
+            cockpit_c.borrow_mut().dispatch(GuapShellAction::RefreshActiveTool);
+            sync_cockpit_listview(&list_c, &cockpit_c, &status_c, false);
+            let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
+            Ok(())
+        });
+    }
+
+    {
+        let cockpit_c = cockpit.clone();
+        let inspector_c = inspector.clone();
+        wnd.on().wm_command(IDM_VIEW_HEX, co::CMD::Menu, move || {
+            cockpit_c.borrow_mut().toggle_hex_inspector();
+            let _ = inspector_c.set_text(&format_cockpit_inspector(&cockpit_c.borrow()));
             Ok(())
         });
     }

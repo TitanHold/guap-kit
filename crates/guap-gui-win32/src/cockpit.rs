@@ -212,6 +212,17 @@ impl<H: SuiteWorkbenchHost> Win32CockpitWindow<H> {
         format!("Mount: {}", self.state.shell.host_posture.mount_status().badge_label())
     }
 
+    /// Toggles the Zone 5 inspector between `HexAndStream` and `StructuredJson`.
+    pub fn toggle_hex_inspector(&mut self) -> InspectorTab {
+        let next = if self.state.shell.inspector_tab == InspectorTab::HexAndStream {
+            InspectorTab::StructuredJson
+        } else {
+            InspectorTab::HexAndStream
+        };
+        self.dispatch(GuapShellAction::SwitchInspectorTab(next));
+        next
+    }
+
     /// Dispatches a `GuapShellAction`, refreshing or hydrating CLI state via `SuiteWorkbenchHost` when needed.
     pub fn dispatch(&mut self, action: GuapShellAction) {
         match action {
@@ -1144,5 +1155,15 @@ mod tests {
             path: "evidence.E01".to_string(),
         };
         assert_eq!(cockpit.profile_badge_label(), "Profile: Offline Target");
+    }
+
+    #[test]
+    fn win32_cockpit_toggle_hex_inspector_switches_tabs_deterministically() {
+        let mut cockpit = Win32CockpitWindow::new(MockSuiteHost { version: 0 }, GuapShellMode::StandaloneSuite);
+        assert_eq!(cockpit.state().shell.inspector_tab, InspectorTab::StructuredJson);
+        assert_eq!(cockpit.toggle_hex_inspector(), InspectorTab::HexAndStream);
+        assert_eq!(cockpit.state().shell.inspector_tab, InspectorTab::HexAndStream);
+        assert_eq!(cockpit.toggle_hex_inspector(), InspectorTab::StructuredJson);
+        assert_eq!(cockpit.state().shell.inspector_tab, InspectorTab::StructuredJson);
     }
 }
