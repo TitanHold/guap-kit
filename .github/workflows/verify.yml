@@ -66,7 +66,7 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo miri setup
-      - run: cargo miri test --locked -p guap-table --lib -p guap-export --lib -p guap-mcp --lib
+      - run: cargo miri test --locked --lib -p guap-table -p guap-export -p guap-mcp
 
   cargo-vet:
     name: Supply-Chain Audits (cargo-vet)
@@ -91,7 +91,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
-      - run: cargo kani -p guap-mcp --harness proof_policy_gate_forensic_lock
+        with:
+          args: -p guap-mcp --harness proof_policy_gate_forensic_lock --locked
 
   mutants:
     name: Mutation Testing (cargo-mutants)
