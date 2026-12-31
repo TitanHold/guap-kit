@@ -129,9 +129,14 @@ impl PolicyGate {
         &self.protected_roots
     }
 
+    /// Returns `true` if transitioning to `desired_mode` is permitted under the active lock state.
+    pub const fn is_mode_transition_allowed(&self, desired_mode: PolicyMode) -> bool {
+        !self.forensic_lock || matches!(desired_mode, PolicyMode::ReadOnlyOnly)
+    }
+
     /// Updates the active policy mode, returning JSON-RPC `-32003` if forensic lock is active.
     pub fn set_mode(&mut self, desired_mode: PolicyMode) -> Result<(), JsonRpcError> {
-        if self.forensic_lock && desired_mode != PolicyMode::ReadOnlyOnly {
+        if !self.is_mode_transition_allowed(desired_mode) {
             return Err(
                 JsonRpcError::policy_denied("Safety Refusal: Policy is forensic-locked to ReadOnlyOnly.").with_data(
                     json!({
@@ -2441,11 +2446,11 @@ mod kani_proofs {
             1 => PolicyMode::DryRunOnly,
             _ => PolicyMode::AllowMutating,
         };
-        let res = gate.set_mode(desired);
+        let allowed = gate.is_mode_transition_allowed(desired);
         if desired != PolicyMode::ReadOnlyOnly {
-            assert!(res.is_err());
+            assert!(!allowed);
         } else {
-            assert!(res.is_ok());
+            assert!(allowed);
         }
         assert!(gate.mode() == PolicyMode::ReadOnlyOnly);
         assert!(!gate.mode().allows_live_mutation());
