@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/guap-table",
     "crates/guap-export",
-    "crates/guap-gui-win32",
     "crates/guap-gui-iced",
     "crates/guap-mcp",
     "crates/guap-volume",
@@ -44,7 +43,6 @@ regex = "1.13"
 sha2 = "0.11"
 csv = "1.4"
 tracing = "0.1"
-winsafe = { version = "0.0.29", features = ["gui", "shell"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "tokio", "linux-theme-detection", "x11", "wayland"] }
 windows = "0.62"
 rfd = "0.18"

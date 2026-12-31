@@ -5,6 +5,9 @@ Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.
 
 ## [Unreleased]
 
+### Removed
+- **Win32 Desktop UI Retirement (`guap-gui-win32`, `winsafe`)**: Removed `crates/guap-gui-win32` and the `winsafe` workspace dependency, consolidating GUAP desktop UI onto `guap-gui-iced` (`iced 0.14` with `tiny-skia` software rendering, `#![forbid(unsafe_code)]`). Read-only volume probes in `guap-volume` (`windows`) and NT device path guards remain intact.
+
 ### Changed
 - **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 
