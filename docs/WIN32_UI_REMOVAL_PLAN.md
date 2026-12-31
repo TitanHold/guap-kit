@@ -10,7 +10,7 @@ The GUAP workspace currently maintains **two parallel desktop UI stacks** across
 1. A Windows-only native Win32 (`winsafe` + `ComCtl v6` + `SysListView32` + raw Win32 `HWND` message-loop) stack (`11` crates: `guap-gui-win32`, `guap-win32`, and `9` `*-win32` suite crates).
 2. A cross-platform **Iced 0.14** stack built on `guap-gui-iced` with CPU software rasterization (`tiny-skia` fallback, zero mandatory GPU driver dependency), `guap-iced`, and `9` `*-iced` suite crates.
 
-Maintaining `winsafe` + raw `HWND`/`LPARAM`/subclass `unsafe` FFI code alongside `guap-gui-iced` duplicates UI state management, increases Windows-only `unsafe` surface area (the single largest concentration of non-OS-probe `unsafe` blocks outside kernel/volume/NTFS leaves), splits packaging/MSI/Winget/Scoop/CI matrices, and requires maintaining dual GUI harnesses in `guap-ai` and `guap-e2e`.
+Maintaining `winsafe` + raw `HWND`/`LPARAM`/subclass `unsafe` FFI code alongside `guap-gui-iced` duplicates UI state management, increases Windows-only `unsafe` surface area (the single largest concentration of non-OS-probe `unsafe` blocks outside kernel/volume/NTFS leaves), splits packaging/MSI/Winget/Scoop/CI matrices, and requires maintaining dual GUI harnesses in CI/sandbox release automation and `guap-e2e`.
 
 **Objective:** Retire all `11` Win32 UI crates and remove the `winsafe` dependency from the entire ecosystem in a single coordinated `.guap-kit-rev` atomic wave, promoting `iced` (`tiny-skia` CPU renderer + `guap-gui-iced`) as the sole desktop GUI across Windows, Linux, and macOS (where supported).
 
@@ -35,8 +35,8 @@ Maintaining `winsafe` + raw `HWND`/`LPARAM`/subclass `unsafe` FFI code alongside
 *(Note: `mail2mail` is headless CLI + MCP only and does not contain a `*-win32` crate, though `guap.ca/mail2mail/index.html` must still be audited for shared footer/ecosystem Win32 copy.)*
 
 ### `winsafe` & Supply-Chain Removal
-- Remove `winsafe` from `audit-root/guap-kit/Cargo.toml`, `audit-root/guap-kit/Cargo.lock`, and any suite `Cargo.toml` / `Cargo.lock` where present.
-- Regenerate `audit-root/guap-kit/supply-chain/config.toml` and `imports.lock` via `cargo vet regenerate exemptions` after `winsafe` (and Windows ComCtl manifest build-script transitive crates only used by `*-win32`) leave the dependency graph.
+- Remove `winsafe` from `guap-kit/Cargo.toml`, `guap-kit/Cargo.lock`, and any suite `Cargo.toml` / `Cargo.lock` where present.
+- Regenerate `guap-kit/supply-chain/config.toml` and `imports.lock` via `cargo vet regenerate exemptions` after `winsafe` (and Windows ComCtl manifest build-script transitive crates only used by `*-win32`) leave the dependency graph.
 - Remove `guap-gui-win32` `[policy.guap-gui-win32]` from `guap-kit/supply-chain/config.toml` and remove any Win32 exception clauses in `guap-kit/deny.toml` or `guap-kit/docs/RUST_HARDENING_STANDARDS.md`.
 
 ---
@@ -70,66 +70,66 @@ CLI crates currently referencing `win32` or `iced` launchers (`android2rust-cli`
 
 ### B. Workspace `metadata.json` Manifests (`10` Files)
 Update `"binaries"`, `"description"`, and `"majorCapabilities"` to drop `*-win32` / `WinSafe` references across:
-- `audit-root/guap/metadata.json`
-- `audit-root/android2rust/metadata.json`
-- `audit-root/chrome2rust/metadata.json`
-- `audit-root/forensics2rust/metadata.json`
-- `audit-root/fs2rust/metadata.json`
-- `audit-root/mail2rust/metadata.json`
-- `audit-root/net2rust/metadata.json`
-- `audit-root/robocopy2rust/metadata.json`
-- `audit-root/sys2rust/metadata.json`
-- `audit-root/winctl2rust/metadata.json`
+- `guap/metadata.json`
+- `android2rust/metadata.json`
+- `chrome2rust/metadata.json`
+- `forensics2rust/metadata.json`
+- `fs2rust/metadata.json`
+- `mail2rust/metadata.json`
+- `net2rust/metadata.json`
+- `robocopy2rust/metadata.json`
+- `sys2rust/metadata.json`
+- `winctl2rust/metadata.json`
 
-### C. `.guap-kit-rev` Atomic Parity Lockstep (`Tartarus` + `11` Consumer Repos)
+### C. `.guap-kit-rev` Atomic Parity Lockstep (`11` Consumer Repos & Downstream Tooling)
 Removal of `crates/guap-gui-win32` from `guap-kit` is a breaking workspace manifest change for all consumers pinning `../guap-kit` via `.guap-kit-rev`:
 1. Land `guap-kit` PR removing `crates/guap-gui-win32` and `winsafe` -> capture new `guap-kit` commit SHA (`<NEW_KIT_SHA>`).
 2. Update `.guap-kit-rev` atomically across all `11` consumer repositories (`guap`, `guap-e2e`, `android2rust`, `chrome2rust`, `forensics2rust`, `fs2rust`, `mail2rust`, `net2rust`, `robocopy2rust`, `sys2rust`, `winctl2rust`) together with removing their `*-win32` crates.
-3. Update `DEFAULT_GUAP_KIT_REV` in `guap-ai/antigravity/bridge/scripts/sync-workflows.ts` and `Tartarus` bootstrap scripts to `<NEW_KIT_SHA>` before re-running workflow sync.
+3. Update pinned `guap-kit` revision defaults in automated CI workflow generation and downstream consumer pinning scripts to `<NEW_KIT_SHA>` before re-running workflow sync.
 
 ### D. `guap-e2e` (`e2e-r4` & `e2e-tiers`)
-- `audit-root/guap-e2e/crates/e2e-r4/src/surface_fs/mod.rs`:
+- `guap-e2e/crates/e2e-r4/src/surface_fs/mod.rs`:
   - Remove `"crates/chrome2rust-win32/src/main.rs"`, `"crates/chrome2rust-win32/src/win32_app.rs"`, and `"crates/chrome2rust-win32/src/win32_state.rs"` from `CHROME2RUST_BASELINE_FILES` (once `chrome2rust-win32` is deleted).
-- `audit-root/guap-e2e/crates/e2e-r4/src/surface_bin/mod.rs` & `pe_inspect.rs`:
+- `guap-e2e/crates/e2e-r4/src/surface_bin/mod.rs` & `pe_inspect.rs`:
   - Audit binary discovery and manifest parity tests so `--r4-check` no longer expects `*-win32.exe` artifacts.
-- `audit-root/guap-e2e/crates/e2e-tiers`:
+- `guap-e2e/crates/e2e-tiers`:
   - Update `catalog/` GUI smoke checks (if referencing `*-win32`) to target `*-iced` binaries under software rasterization.
 
-### E. `guap-ai` Tooling, Matrix & Release Gate
-- `guap-ai/antigravity/bridge/scripts/sync-workflows.ts`:
-  - Update `DEFAULT_GUAP_KIT_REV` to `<NEW_KIT_SHA>`.
-  - Remove `*-win32` binary names from `windowsBins` / release artifact matrices across all suites and `guap`.
-- `guap-ai/antigravity/config/sandbox-gui-matrix.json`:
+### E. Automated CI Workflow Generation, GUI Matrix & Release Gate
+- Automated CI workflow generation templates:
+  - Update the pinned `guap-kit` revision default to `<NEW_KIT_SHA>`.
+  - Remove `*-win32` binary names from Windows release artifact matrices across all suites and `guap`.
+- Windows Sandbox GUI verification matrix:
   - Remove `win32` GUI launch entries; validate every suite via its `*-iced` target with `ICED_BACKEND=tiny-skia`.
-- `guap-ai/antigravity/scripts/sandbox-release-gate.ps1`:
+- Windows Sandbox GUI release gate harness:
   - Remove `*-win32.exe` build, smoke-launch, and checksum assertions; retain `*-iced` smoke verification inside Windows Sandbox (`wsb.exe`).
-- `guap-ai/antigravity/bridge/src/factory.ts` & `guap-ai/antigravity/bridge/scripts/factory.ts`:
+- Ecosystem repository audit & gate automation:
   - Remove Win32 crate scaffolding/gate references and update repo audit expectations to Iced-only UI.
 
 ### F. Packaging & Distribution (`guap/packaging/`)
-- `audit-root/guap/packaging/msi/guap.wxs`:
+- `guap/packaging/msi/guap.wxs`:
   - Remove `<Component Id="GuapWin32Exe" ...>` (`guap-win32.exe`).
   - Retarget `<Shortcut Id="ApplicationStartMenuShortcut" ...>` from `Name="GUAP Console (Win32)"` / `[INSTALLFOLDER]guap-win32.exe` to `Name="GUAP Console"` / `[INSTALLFOLDER]guap-iced.exe`.
-- `audit-root/guap/packaging/msi/build-msi.ps1` & `audit-root/guap/packaging/build-portable.ps1`:
+- `guap/packaging/msi/build-msi.ps1` & `guap/packaging/build-portable.ps1`:
   - Verify portable/MSI artifact checks assert `guap.exe`, `guap-mcp.exe`, and `guap-iced.exe` only.
-- `audit-root/guap/packaging/scoop/guap.json`:
+- `guap/packaging/scoop/guap.json`:
   - Remove `guap-win32.exe` from `"bin"` / `"shortcuts"`; point desktop shortcut to `guap-iced.exe`.
-- `audit-root/guap/packaging/winget/manifests/t/TitanHold/guap/0.1.0/*`:
+- `guap/packaging/winget/manifests/t/TitanHold/guap/0.1.0/*`:
   - Update installer manifest metadata/descriptions to remove Win32 binary claims.
-- `audit-root/guap/packaging/deb/build-deb.sh` & `audit-root/guap/packaging/homebrew/guap.rb`:
+- `guap/packaging/deb/build-deb.sh` & `guap/packaging/homebrew/guap.rb`:
   - Remove Win32 wording/conditional exclusions; ensure `guap-iced` is packaged and symlinked cleanly.
 
 ### G. `guap.ca` Static Hub & Documentation (`11` Wikis)
-- Update `audit-root/guap.ca/index.html`, `audit-root/guap.ca/README.md`, and all `11` subpages (`guap`, `sys2rust`, `net2rust`, `forensics2rust`, `winctl2rust`, `fs2rust`, `chrome2rust`, `mail2rust`, `mail2mail`, `android2rust`, `robocopy2rust`) to remove `*-win32` / `WinSafe` binary badges and showcase `Iced 0.14` (`tiny-skia` CPU software rasterizer) as the unified cross-platform UI.
+- Update `guap.ca/index.html`, `guap.ca/README.md`, and all `11` subpages (`guap`, `sys2rust`, `net2rust`, `forensics2rust`, `winctl2rust`, `fs2rust`, `chrome2rust`, `mail2rust`, `mail2mail`, `android2rust`, `robocopy2rust`) to remove `*-win32` / `WinSafe` binary badges and showcase `Iced 0.14` (`tiny-skia` CPU software rasterizer) as the unified cross-platform UI.
 - Update all `11` `.wiki` repositories (`guap-kit.wiki`, `guap.wiki`, `android2rust.wiki`, `chrome2rust.wiki`, `forensics2rust.wiki`, `fs2rust.wiki`, `mail2rust.wiki`, `net2rust.wiki`, `robocopy2rust.wiki`, `sys2rust.wiki`, `winctl2rust.wiki`), including replacing `guap-kit.wiki/Dual-GUI-Hosts-Win32-and-Iced.md` (redirect/update to Iced-only architecture) and updating `Architecture.md`, `Building-Testing-and-CI-CD.md`, and `Security-and-Stability.md`.
 
 ---
 
 ## 5. Sequenced Execution Waves & Rollback Strategy
 
-1. **Wave 0 — Iced `tiny-skia` RDP & Sandbox Parity Sign-Off**: Run `sandbox-release-gate.ps1` with `ICED_BACKEND=tiny-skia` across all `10` Iced GUIs inside `wsb.exe` and Linux Xvfb/headless tests; confirm zero missing tool tables or export regressions.
+1. **Wave 0 — Iced `tiny-skia` RDP & Sandbox Parity Sign-Off**: Run Windows Sandbox GUI release verification with `ICED_BACKEND=tiny-skia` across all `10` Iced GUIs inside `wsb.exe` and Linux Xvfb/headless tests; confirm zero missing tool tables or export regressions.
 2. **Wave 1 — `guap-kit` Win32 Removal**: Delete `crates/guap-gui-win32`, drop `winsafe` from `Cargo.toml`/`Cargo.lock`, update `supply-chain/`, run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --locked check`, and `cargo vet check --locked`. Tag/push `guap-kit` -> `<NEW_KIT_SHA>`.
-3. **Wave 2 — `guap-e2e` & `guap-ai` Tooling Update**: Update `.guap-kit-rev`, `e2e-r4` (`CHROME2RUST_BASELINE_FILES` + `surface_bin`), `sync-workflows.ts`, `sandbox-gui-matrix.json`, `sandbox-release-gate.ps1`, and `factory.ts`.
+3. **Wave 2 — `guap-e2e` & CI/Sandbox Tooling Update**: Update `.guap-kit-rev`, `e2e-r4` (`CHROME2RUST_BASELINE_FILES` + `surface_bin`), automated CI workflow generation, Windows Sandbox GUI matrix/gate scripts, and repository audit tooling.
 4. **Wave 3 — Flagship `guap` & `9` Domain Suites**: Atomically update `.guap-kit-rev` to `<NEW_KIT_SHA>`, delete the remaining `10` Win32 crates, update `*-cli`, `metadata.json`, and `guap/packaging/*`, sync workflows, and validate with `cargo test --workspace`, `cargo deny --locked`, and `guap-e2e --all --r4-check`.
 5. **Wave 4 — `guap.ca` & `11` Wikis**: Update `guap.ca` and all `11` `.wiki` repos; validate `guap.ca` production build and wiki link integrity.
 
