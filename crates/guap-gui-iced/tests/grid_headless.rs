@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use guap_export::ExportFormat;
@@ -25,7 +27,13 @@ fn make_provider(id: &'static str, title: &'static str, count: usize) -> Arc<dyn
                 ],
             )
             .with_detail_json(serde_json::json!({ "entry": i, "tool": id }))
-            .with_raw_bytes(vec![0xde, 0xad, 0xbe, 0xef, (i & 0xff) as u8])
+            .with_raw_bytes(vec![
+                0xde,
+                0xad,
+                0xbe,
+                0xef,
+                u8::try_from(i & 0xff).expect("masked byte fits u8"),
+            ])
         })
         .collect();
 

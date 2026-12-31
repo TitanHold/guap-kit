@@ -1,0 +1,13 @@
+examine_globs = [
+  "crates/guap-table/src/**/*.rs",
+  "crates/guap-export/src/**/*.rs",
+  "crates/guap-mcp/src/**/*.rs",
+]
+exclude_globs = [
+  "crates/guap-gui-win32/**",
+  "crates/guap-gui-iced/**",
+  "crates/guap-volume/**",
+  "**/tests/**",
+]
+timeout_multiplier = 3.0
+minimum_test_timeout = 30

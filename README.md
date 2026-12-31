@@ -134,6 +134,11 @@ Explore the full [`guap-kit` Project Wiki](https://github.com/TitanHold/guap-kit
 - [Building, Testing & Downstream Integration](https://github.com/TitanHold/guap-kit/wiki/Building-Testing-and-Integration)
 - [Security & Stability](https://github.com/TitanHold/guap-kit/wiki/Security-and-Stability)
 
+## Hardening Standards & Roadmap
+
+- [Rust Hardening & Verification Standards (`RUST_HARDENING_STANDARDS.md`)](docs/RUST_HARDENING_STANDARDS.md) — Workspace lints (`unsafe_code = "forbid"`, `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`), `zerocopy`/`proptest`, `cargo-vet`, `cargo-deny`, Kani, Miri, Nextest, and `cargo-mutants` gates.
+- [Win32 UI Removal & Iced Consolidation Plan (`WIN32_UI_REMOVAL_PLAN.md`)](docs/WIN32_UI_REMOVAL_PLAN.md) — Planned retirement roadmap for the 11 Win32 UI crates and `winsafe` consolidation onto `guap-gui-iced` (`tiny-skia`).
+
 ## License
 
 Licensed under the [**Apache License, Version 2.0**](LICENSE). See [`NOTICE`](NOTICE) for attribution.

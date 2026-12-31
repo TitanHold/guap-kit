@@ -129,9 +129,14 @@ impl PolicyGate {
         &self.protected_roots
     }
 
+    /// Returns `true` if transitioning to `desired_mode` is permitted under the active lock state.
+    pub const fn is_mode_transition_allowed(&self, desired_mode: PolicyMode) -> bool {
+        !self.forensic_lock || matches!(desired_mode, PolicyMode::ReadOnlyOnly)
+    }
+
     /// Updates the active policy mode, returning JSON-RPC `-32003` if forensic lock is active.
     pub fn set_mode(&mut self, desired_mode: PolicyMode) -> Result<(), JsonRpcError> {
-        if self.forensic_lock && desired_mode != PolicyMode::ReadOnlyOnly {
+        if !self.is_mode_transition_allowed(desired_mode) {
             return Err(
                 JsonRpcError::policy_denied("Safety Refusal: Policy is forensic-locked to ReadOnlyOnly.").with_data(
                     json!({
@@ -2411,5 +2416,43 @@ mod tests {
                 .unwrap();
             assert_eq!(replay["error"]["code"], json!(JsonRpcError::POLICY_DENIED));
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_policy_gate_forensic_lock() {
+        let allow_mutating: bool = kani::any();
+        let dry_run_only: bool = kani::any();
+        let mode = PolicyMode::from_flags(allow_mutating, dry_run_only);
+        if dry_run_only {
+            assert!(!mode.allows_live_mutation());
+            assert!(mode == PolicyMode::DryRunOnly);
+        } else if !allow_mutating {
+            assert!(mode == PolicyMode::ReadOnlyOnly);
+            assert!(!mode.allows_live_mutation());
+            assert!(!mode.allows_dry_run_preview());
+        }
+
+        let mut gate = PolicyGate::new(PolicyMode::ReadOnlyOnly).with_forensic_lock(true);
+        assert!(gate.is_forensic_locked());
+        assert!(gate.mode() == PolicyMode::ReadOnlyOnly);
+
+        let desired = match kani::any::<u8>() % 3 {
+            0 => PolicyMode::ReadOnlyOnly,
+            1 => PolicyMode::DryRunOnly,
+            _ => PolicyMode::AllowMutating,
+        };
+        let allowed = gate.is_mode_transition_allowed(desired);
+        if desired != PolicyMode::ReadOnlyOnly {
+            assert!(!allowed);
+        } else {
+            assert!(allowed);
+        }
+        assert!(gate.mode() == PolicyMode::ReadOnlyOnly);
+        assert!(!gate.mode().allows_live_mutation());
     }
 }

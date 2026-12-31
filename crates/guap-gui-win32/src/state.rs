@@ -661,7 +661,13 @@ mod tests {
                     ],
                 )
                 .with_detail_json(serde_json::json!({ "idx": i }))
-                .with_raw_bytes(vec![0x4d, 0x5a, 0x90, 0x00, (i & 0xff) as u8])
+                .with_raw_bytes(vec![
+                    0x4d,
+                    0x5a,
+                    0x90,
+                    0x00,
+                    u8::try_from(i & 0xff).expect("masked byte fits u8"),
+                ])
             })
             .collect();
 

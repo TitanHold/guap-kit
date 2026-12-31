@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use chrono::{TimeZone, Utc};
 use guap_export::{
     CustodyLeaf, CustodyManifest, CustodyVerifyMode, EdgeCaseFlag, ExportFormat, ExportOptions, MountVerification,
@@ -552,7 +554,9 @@ fn hash_file_streaming_matches_in_memory_digests_across_multiple_chunks() {
     assert_eq!(empty_512, sha512_hex(b""));
 
     // Multi-chunk file (> 2 * 64 KiB)
-    let payload: Vec<u8> = (0..150_000usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..150_000usize)
+        .map(|i| u8::try_from((i * 31 + 7) % 251).expect("mod 251 fits u8"))
+        .collect();
     let big_path = tmp.path().join("multi_chunk.gguf");
     std::fs::write(&big_path, &payload).unwrap();
     let (big_len, big_256, big_512) = hash_file_streaming(&big_path).unwrap();

@@ -18,8 +18,17 @@ repository = "https://github.com/TitanHold/guap-kit"
 homepage = "https://guap.ca/guap-kit/"
 authors = ["GUAP Contributors"]
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"
 
 [workspace.dependencies]
 guap-table = { path = "crates/guap-table" }
