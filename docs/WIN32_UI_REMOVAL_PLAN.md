@@ -1,6 +1,6 @@
 # Win32 UI Removal & Iced (`tiny-skia`) Consolidation Plan (R5)
 
-**Status:** Planning Blueprint Only (do **not** delete Win32 crates under this plan until all parity, RDP rendering, packaging, and `.guap-kit-rev` gates below are satisfied in a dedicated release wave).
+**Status:** Completed (`guap-gui-win32` and `winsafe` removed from `guap-kit`; downstream `guap-win32` and 9 `*-win32` crates retired in favor of unified `guap-gui-iced` with `tiny-skia` software rasterization).
 
 ---
 

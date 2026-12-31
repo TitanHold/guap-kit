@@ -248,7 +248,7 @@ pub struct TableSnapshot {
     pub custody_root_sha256: Option<String>,
 }
 
-/// Unified keyboard and toolbar command enum shared by WinSafe and Iced 0.14.
+/// Unified keyboard and toolbar command enum for Iced 0.14.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuapShellAction {
     /// `Ctrl+K`
@@ -291,7 +291,7 @@ pub enum GuapShellAction {
     ToggleThemeDarkLight,
 }
 
-/// Suite plug-in trait implemented by `*2rust` suites and `guap` to drive Win32 and Iced hosts.
+/// Suite plug-in trait implemented by `*2rust` suites and `guap` to drive Iced 0.14 hosts.
 pub trait SuiteWorkbenchHost: Send + Sync {
     fn suite_id(&self) -> &'static str;
     fn display_title(&self) -> &'static str;
@@ -316,7 +316,7 @@ pub trait SuiteWorkbenchHost: Send + Sync {
     }
 }
 
-/// Headless 5-zone shell state machine shared by `guap-gui-win32` and `guap-gui-iced`.
+/// Headless 5-zone shell state machine for `guap-gui-iced`.
 #[derive(Debug, Clone)]
 pub struct GuapShellState {
     pub mode: GuapShellMode,

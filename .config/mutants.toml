@@ -4,7 +4,6 @@ examine_globs = [
   "crates/guap-mcp/src/**/*.rs",
 ]
 exclude_globs = [
-  "crates/guap-gui-win32/**",
   "crates/guap-gui-iced/**",
   "crates/guap-volume/**",
   "**/tests/**",
