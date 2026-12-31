@@ -50,24 +50,27 @@ impl DarkPalette {
 pub fn apply_title_bar_dark_mode(hwnd: &w::HWND, dark: bool) {
     let win_hwnd = WinHwnd(hwnd.ptr());
     let enabled: i32 = i32::from(dark);
+    let cb_size = u32::try_from(size_of::<i32>()).expect("i32 size fits u32");
     // SAFETY: `win_hwnd` wraps a live window handle owned by `winsafe`, and `&raw const enabled`
-    // points to a valid stack-allocated `i32` whose byte size matches `size_of::<i32>()`.
-    unsafe {
-        if DwmSetWindowAttribute(
+    // points to a valid stack-allocated `i32` whose byte size matches `cb_size`.
+    let primary_res = unsafe {
+        DwmSetWindowAttribute(
             win_hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&raw const enabled).cast::<c_void>(),
-            size_of::<i32>() as u32,
+            cb_size,
         )
-        .is_err()
-        {
-            let _ = DwmSetWindowAttribute(
+    };
+    if primary_res.is_err() {
+        // SAFETY: Fallback attribute 19 uses the same live `win_hwnd` and stack `enabled` pointer.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
                 win_hwnd,
                 DWMWINDOWATTRIBUTE(19),
                 (&raw const enabled).cast::<c_void>(),
-                size_of::<i32>() as u32,
-            );
-        }
+                cb_size,
+            )
+        };
     }
 }
 
@@ -91,15 +94,20 @@ pub fn apply_listview_dark_mode(list: &gui::ListView, dark: bool) {
         if let Some(header) = list.header() {
             apply_control_theme(header.hwnd(), Some("DarkMode_ItemsView"));
         }
-        // SAFETY: Sending standard `LVM_SET*COLOR` messages with plain `COLORREF` values to a live
-        // `SysListView32` control on the UI thread preserves all memory and handle invariants.
+        // SAFETY: Sending `LVM_SETBKCOLOR` with a plain `COLORREF` value to a live `SysListView32` control is memory-safe.
         unsafe {
             let _ = list.hwnd().SendMessage(msg::LvmSetBkColor {
                 color: Some(DARK_SURFACE),
             });
+        }
+        // SAFETY: Sending `LVM_SETTEXTBKCOLOR` with a plain `COLORREF` value to a live `SysListView32` control is memory-safe.
+        unsafe {
             let _ = list.hwnd().SendMessage(msg::LvmSetTextBkColor {
                 color: Some(DARK_SURFACE),
             });
+        }
+        // SAFETY: Sending `LVM_SETTEXTCOLOR` with a plain `COLORREF` value to a live `SysListView32` control is memory-safe.
+        unsafe {
             let _ = list.hwnd().SendMessage(msg::LvmSetTextColor { color: Some(DARK_TEXT) });
         }
     } else {

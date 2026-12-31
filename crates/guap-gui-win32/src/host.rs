@@ -130,7 +130,7 @@ fn build_main_menu(actions: &[Arc<dyn ActionCommand>], include_regex_item: bool)
             };
             let label = format!("{} {}", badge, action.command_id());
             m.as_hmenu().append_item(&[w::MenuItem::Entry {
-                cmd_id: IDM_ACTION_BASE + (idx as u16),
+                cmd_id: IDM_ACTION_BASE + u16::try_from(idx).expect("action menu index fits u16"),
                 text: &label,
             }])?;
         }
@@ -416,11 +416,12 @@ pub fn run_win32_suite(
             }
             apply_listview_dark_mode(&list_c, dark_mode);
             if let Some(hfont) = &mono_raw {
-                // SAFETY: `inspector_c` is a live `EDIT` child window and `hfont` references the
-                // `DarkPalette` GDI font kept alive for the lifetime of the window.
+                // SAFETY: `hfont` references the `DarkPalette` GDI font kept alive for the lifetime of the window.
+                let hfont_copy = unsafe { hfont.raw_copy() };
+                // SAFETY: `inspector_c` is a live `EDIT` child window and `hfont_copy` is a live GDI font handle.
                 unsafe {
                     inspector_c.hwnd().SendMessage(msg::WmSetFont {
-                        hfont: hfont.raw_copy(),
+                        hfont: hfont_copy,
                         redraw: true,
                     });
                 }
@@ -792,7 +793,7 @@ pub fn run_win32_suite(
     // + explicit operator confirmation for mutating actions, and refresh the grid on success.
     let action_count = state.borrow().actions.len().min(MAX_ACTION_MENU_ITEMS);
     for idx in 0..action_count {
-        let cmd_id = IDM_ACTION_BASE + (idx as u16);
+        let cmd_id = IDM_ACTION_BASE + u16::try_from(idx).expect("action menu index fits u16");
         let wnd_c = wnd.clone();
         let state_c = state.clone();
         let list_c = list.clone();
@@ -1184,15 +1185,21 @@ pub(crate) fn run_win32_cockpit_native<H: SuiteWorkbenchHost + 'static>(
             }
             apply_listview_dark_mode(&list_c, dark_mode);
             if let Some(ref f) = mono_raw {
-                // SAFETY: `list_c` and `inspector_c` are live child controls and `f` borrows the
-                // GDI font owned by `palette` for the lifetime of the window.
+                // SAFETY: `f` borrows the GDI font owned by `palette` for the lifetime of the window.
+                let list_font = unsafe { f.raw_copy() };
+                // SAFETY: `list_c` is a live child control and `list_font` is a valid GDI font handle.
                 unsafe {
                     list_c.hwnd().SendMessage(msg::WmSetFont {
-                        hfont: f.raw_copy(),
+                        hfont: list_font,
                         redraw: true,
                     });
+                }
+                // SAFETY: `f` borrows the GDI font owned by `palette` for the lifetime of the window.
+                let insp_font = unsafe { f.raw_copy() };
+                // SAFETY: `inspector_c` is a live child control and `insp_font` is a valid GDI font handle.
+                unsafe {
                     inspector_c.hwnd().SendMessage(msg::WmSetFont {
-                        hfont: f.raw_copy(),
+                        hfont: insp_font,
                         redraw: true,
                     });
                 }

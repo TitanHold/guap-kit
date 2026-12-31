@@ -2413,3 +2413,41 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_policy_gate_forensic_lock() {
+        let allow_mutating: bool = kani::any();
+        let dry_run_only: bool = kani::any();
+        let mode = PolicyMode::from_flags(allow_mutating, dry_run_only);
+        if dry_run_only {
+            assert!(!mode.allows_live_mutation());
+            assert!(mode == PolicyMode::DryRunOnly);
+        } else if !allow_mutating {
+            assert!(mode == PolicyMode::ReadOnlyOnly);
+            assert!(!mode.allows_live_mutation());
+            assert!(!mode.allows_dry_run_preview());
+        }
+
+        let mut gate = PolicyGate::new(PolicyMode::ReadOnlyOnly).with_forensic_lock(true);
+        assert!(gate.is_forensic_locked());
+        assert!(gate.mode() == PolicyMode::ReadOnlyOnly);
+
+        let desired = match kani::any::<u8>() % 3 {
+            0 => PolicyMode::ReadOnlyOnly,
+            1 => PolicyMode::DryRunOnly,
+            _ => PolicyMode::AllowMutating,
+        };
+        let res = gate.set_mode(desired);
+        if desired != PolicyMode::ReadOnlyOnly {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+        }
+        assert!(gate.mode() == PolicyMode::ReadOnlyOnly);
+        assert!(!gate.mode().allows_live_mutation());
+    }
+}

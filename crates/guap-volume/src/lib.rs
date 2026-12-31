@@ -249,8 +249,17 @@ mod win {
         let mut fs_flags = 0u32;
         // SAFETY: `root_w` is a valid volume root with a trailing backslash; `fs_flags` and `fs_name_buf` are
         // writable stack storage, and the unused out-parameters are `None`.
-        unsafe { GetVolumeInformationW(&root_w, None, None, None, Some(&mut fs_flags), Some(&mut fs_name_buf)) }
-            .map_err(|e| os_err("GetVolumeInformationW", path, &e))?;
+        unsafe {
+            GetVolumeInformationW(
+                &root_w,
+                None,
+                None,
+                None,
+                Some(&raw mut fs_flags),
+                Some(&mut fs_name_buf),
+            )
+        }
+        .map_err(|e| os_err("GetVolumeInformationW", path, &e))?;
         let volume_read_only = fs_flags & FILE_READ_ONLY_VOLUME != 0;
 
         let mut guid_buf = [0u16; 64];
@@ -288,7 +297,7 @@ mod win {
                         0,
                         None,
                         0,
-                        Some(&mut bytes_returned),
+                        Some(&raw mut bytes_returned),
                         None,
                     )
                 } {

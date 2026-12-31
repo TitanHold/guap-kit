@@ -334,6 +334,7 @@ fn compare_f64_i128(f: f64, i: i128) -> Option<Ordering> {
         return Some(Ordering::Greater);
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     let trunc_i = f.trunc() as i128;
     match trunc_i.cmp(&i) {
         Ordering::Less => Some(Ordering::Less),

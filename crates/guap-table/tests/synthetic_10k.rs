@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering;
 
 use chrono::{TimeZone, Utc};
@@ -54,7 +56,12 @@ fn build_synthetic_rows(count: usize) -> Vec<Row> {
             };
             let ip = CellValue::Text(format!("10.{}.{}.{}", (i >> 16) & 0xff, (i >> 8) & 0xff, i & 0xff));
             let mac = CellValue::Text(format!("00:11:22:33:{:02x}:{:02x}", (i >> 8) & 0xff, i & 0xff));
-            let digest = CellValue::Hex(vec![(i & 0xff) as u8, ((i >> 8) & 0xff) as u8, 0xaa, 0xbb]);
+            let digest = CellValue::Hex(vec![
+                u8::try_from(i & 0xff).expect("masked byte fits u8"),
+                u8::try_from((i >> 8) & 0xff).expect("masked byte fits u8"),
+                0xaa,
+                0xbb,
+            ]);
             let latency = CellValue::Uint(((i % 500) + 1) as u64);
 
             Row::new(
@@ -74,7 +81,7 @@ fn build_synthetic_rows(count: usize) -> Vec<Row> {
                 ],
             )
             .with_detail_json(serde_json::json!({ "row_index": i }))
-            .with_raw_bytes(vec![(i & 0xff) as u8, 0x42])
+            .with_raw_bytes(vec![u8::try_from(i & 0xff).expect("masked byte fits u8"), 0x42])
         })
         .collect()
 }
